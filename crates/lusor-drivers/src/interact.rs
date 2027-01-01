@@ -554,8 +554,18 @@ fn build_occluder_meta(
     match platform {
         OcclusionPlatform::Android => {
             let system_bar = is_transient_system_bar_chrome(Platform::Android, el, None);
-            let interactive = !system_bar && is_interactive_occluder(el);
+            let empty_unclickable_wrapper = !el.clickable
+                && el.checked != Some(true)
+                && el.selected != Some(true)
+                && el.focused != Some(true)
+                && el.range.is_none()
+                && (contains_ascii_ignore_case(&el.class, "button")
+                    || contains_ascii_ignore_case(&el.class, "checkbox"))
+                && !has_non_empty_occluder_label(el);
+            let interactive =
+                !system_bar && !empty_unclickable_wrapper && is_interactive_occluder(el);
             let can_occlude = !system_bar
+                && !empty_unclickable_wrapper
                 && (interactive
                     || (!is_non_interactive_layout_container(el)
                         && !is_plain_android_text_view_class(&el.class)
@@ -4965,6 +4975,82 @@ mod tests {
             assert_eq!(occluders[idx], None, "{:?} {:?}", el.id, el.desc);
             assert_eq!(occluded_by_later_element(&raw.elements, screen, idx), None);
         }
+    }
+
+    #[test]
+    fn occluded_by_later_element_skips_unlabeled_nonclickable_compose_button_siblings() {
+        let screen = Some((1080.0, 2400.0));
+        // Google Play Store 55.1.15-31: Compose emits the visible label before an unlabeled,
+        // non-clickable android.widget.Button touch-target sibling.
+        let open_desc = sample_el(
+            "",
+            Some("Open"),
+            None,
+            "android.view.View",
+            [867, 1018, 100, 57],
+        );
+        let open_text = sample_el(
+            "Open",
+            None,
+            None,
+            "android.widget.TextView",
+            [867, 1018, 100, 57],
+        );
+        let open_button_wrapper = sample_el(
+            "",
+            None,
+            None,
+            "android.widget.Button",
+            [822, 1007, 190, 79],
+        );
+        let home_open = vec![open_desc, open_text.clone(), open_button_wrapper.clone()];
+        assert_eq!(
+            compute_occluders(&home_open, screen),
+            vec![None, None, None]
+        );
+
+        let notif_view = sample_el(
+            "",
+            Some("Show notifications and offers."),
+            None,
+            "android.view.View",
+            [799, 124, 68, 68],
+        );
+        let notif_button_wrapper =
+            sample_el("", None, None, "android.widget.Button", [765, 90, 135, 135]);
+        assert_eq!(
+            compute_occluders(&[notif_view, notif_button_wrapper], screen),
+            vec![None, None]
+        );
+
+        // Negative control: a clickable unlabeled Button still counts as an occluder.
+        let mut clickable_button = open_button_wrapper;
+        clickable_button.clickable = true;
+        assert_eq!(
+            compute_occluders(&[open_text, clickable_button], screen),
+            vec![Some(1), None]
+        );
+
+        // Unlabeled non-clickable unchecked CheckBox wrapper does not occlude sibling views.
+        let cb_sibling = sample_el("", None, None, "android.view.View", [40, 800, 60, 60]);
+        let cb_wrapper = sample_el(
+            "",
+            None,
+            None,
+            "android.widget.CheckBox",
+            [20, 780, 100, 100],
+        );
+        assert_eq!(
+            compute_occluders(&[cb_sibling.clone(), cb_wrapper.clone()], screen),
+            vec![None, None]
+        );
+        // Negative control: checked CheckBox still counts as an occluder.
+        let mut checked_cb = cb_wrapper;
+        checked_cb.checked = Some(true);
+        assert_eq!(
+            compute_occluders(&[cb_sibling, checked_cb], screen),
+            vec![Some(1), None]
+        );
     }
 
     #[test]
