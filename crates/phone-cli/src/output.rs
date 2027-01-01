@@ -386,10 +386,24 @@ pub fn emit_error(err: &CliError, json_mode: bool) -> u8 {
     }
 }
 
-/// Returns `true` when an element is likely interactive based on its class and state alone.
+fn has_button_resource_id(id: &str) -> bool {
+    let bytes = id.trim().as_bytes();
+    let Some((&sep, word)) = bytes
+        .len()
+        .checked_sub(7)
+        .and_then(|start| bytes[start..].split_first())
+    else {
+        return false;
+    };
+    matches!(sep, b'.' | b'_' | b'-' | b'/') && word.eq_ignore_ascii_case(b"button")
+}
+
+/// Returns `true` when an element is likely interactive based on its class, resource ID, and state alone.
 #[must_use]
 pub fn is_element_interactive(el: &InteractElement) -> bool {
-    if el.clickable && el.disabled != Some(true) {
+    if el.disabled != Some(true)
+        && (el.clickable || el.id.as_deref().is_some_and(has_button_resource_id))
+    {
         return true;
     }
     let lower = el.class.to_ascii_lowercase();
@@ -2234,5 +2248,141 @@ mod tests {
         let json_val = snapshot_to_json(&screen, true);
         let elems = json_val["elements"].as_array().expect("elements array");
         assert_eq!(elems.len(), 6, "{json_val}");
+    }
+
+    #[test]
+    fn interactive_snapshot_keeps_youtube_ios_pivot_bar_button_ids() {
+        let text_el =
+            |r, frame, text, id| make_el(r, frame, Some(text), None, id, "StaticText", false);
+        let mut home = text_el(
+            "e0",
+            [10, 780, 60, 40],
+            "Home",
+            Some("id.ui.pivotbar.FEwhat_to_watch.button"),
+        );
+        home.selected = Some(true);
+        let mut disabled_tab = text_el(
+            "e4",
+            [20, 500, 100, 36],
+            "DisabledTab",
+            Some("id.ui.pivotbar.disabled.button"),
+        );
+        disabled_tab.disabled = Some(true);
+
+        let screen = SnapshotScreen {
+            seq: 13,
+            size: Some(ScreenSize::new(390, 844)),
+            app: Some("com.google.ios.youtube".to_string()),
+            elements: vec![
+                home,
+                text_el(
+                    "e1",
+                    [105, 780, 60, 40],
+                    "Shorts",
+                    Some("id.ui.pivotbar.FEshorts.button"),
+                ),
+                text_el(
+                    "e2",
+                    [195, 776, 56, 48],
+                    "Create",
+                    Some("id.ui.pivotbar.FEuploads.button"),
+                ),
+                text_el(
+                    "e3",
+                    [310, 780, 60, 40],
+                    "You",
+                    Some("id.ui.pivotbar.FElibrary.button"),
+                ),
+                disabled_tab,
+                text_el(
+                    "e5",
+                    [20, 200, 300, 24],
+                    "Video Title",
+                    Some("id.ui.video.title"),
+                ),
+                text_el("e6", [20, 240, 200, 24], "Plain Text", None),
+            ],
+            formatted: None,
+        };
+
+        let compact = format_snapshot_compact(&screen, true);
+        for (r, label) in [
+            ("e0", "Home"),
+            ("e1", "Shorts"),
+            ("e2", "Create"),
+            ("e3", "You"),
+        ] {
+            assert!(
+                compact.contains(&format!("[{r}] text \"{label}\"")),
+                "missing tab {r} ({label}) in compact: {compact}"
+            );
+        }
+        for dropped in ["DisabledTab", "Video Title", "Plain Text"] {
+            assert!(
+                !compact.contains(dropped),
+                "unexpectedly kept {dropped} in compact: {compact}"
+            );
+        }
+
+        let md = format_snapshot_markdown(&screen, true);
+        assert!(md.contains("**[e1]** `text` Shorts"), "{md}");
+        assert!(md.contains("**[e2]** `text` Create"), "{md}");
+        assert!(md.contains("**[e3]** `text` You"), "{md}");
+        assert!(!md.contains("DisabledTab"), "{md}");
+
+        let json_val = snapshot_to_json(&screen, true);
+        let elems = json_val["elements"].as_array().expect("elements array");
+        assert_eq!(elems.len(), 4, "{json_val}");
+    }
+
+    #[test]
+    fn button_resource_id_interactivity_checks_separators_case_and_disabled() {
+        let make_text = |id: Option<&str>, disabled: Option<bool>| InteractElement {
+            r#ref: Some("e0".to_string()),
+            class: "StaticText".to_string(),
+            text: Some("Label".to_string()),
+            desc: None,
+            id: id.map(str::to_string),
+            value: None,
+            frame: [0, 0, 100, 40],
+            clickable: false,
+            checked: None,
+            disabled,
+            selected: None,
+            focused: None,
+            range: None,
+        };
+
+        for id in [
+            "id.ui.pivotbar.FEshorts.button",
+            "id.ui.pivotbar.FEuploads.BUTTON",
+            "com.example:id/subscribe_button",
+            "com.example:id/subscribe_Button",
+            "nav-share-button",
+            "com.example:id/button",
+        ] {
+            assert!(
+                is_element_interactive(&make_text(Some(id), None)),
+                "expected {id} to be interactive"
+            );
+            assert!(
+                !is_element_interactive(&make_text(Some(id), Some(true))),
+                "expected disabled {id} not to be interactive"
+            );
+        }
+
+        for id in [
+            "button",
+            "id.ui.video.title",
+            "com.example:id/button_label",
+            "com.example:id/mybutton",
+            "id.ui.pivotbar.button\u{00e9}",
+        ] {
+            assert!(
+                !is_element_interactive(&make_text(Some(id), None)),
+                "expected non-button id {id} not to be interactive"
+            );
+        }
+        assert!(!is_element_interactive(&make_text(None, None)));
     }
 }
