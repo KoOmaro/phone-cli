@@ -12134,6 +12134,10 @@ fn wda_setup_command_timeout_kills_stalled_child_and_returns_timeout() {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    let _env_guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     // Fast command succeeds with captured output.
     let mut ok_cmd = Command::new("sh");
     ok_cmd.args(["-c", "printf 'built-ok'"]);
