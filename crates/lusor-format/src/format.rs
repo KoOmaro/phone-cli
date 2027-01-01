@@ -35,12 +35,12 @@ fn short_resource_id(resource_id: &str) -> &str {
 
 fn display_text(node: &StructuredNode) -> String {
     if let Some(text) = node.text.as_deref() {
-        if !text.is_empty() {
+        if !text.trim().is_empty() {
             return sanitize_for_prompt(text);
         }
     }
     if let Some(desc) = node.content_desc.as_deref() {
-        if !desc.is_empty() {
+        if !desc.trim().is_empty() {
             return sanitize_for_prompt(desc);
         }
     }
