@@ -10,7 +10,7 @@
 //! `/inputs/set_value` without tapping; on Android (`Platform::Android`),
 //! `PickerWheel` never calls `set_value` and uses normal tap + text input.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2205,22 +2205,58 @@ pub fn match_elements<'a>(
     }
 }
 
-fn selector_not_found_error(selector: &Selector, count: usize) -> InteractError {
-    if let Some(index) = selector.index {
-        InteractError::NotFound(format!(
+fn selector_not_found_error(
+    selector: &Selector,
+    count: usize,
+    elements: &[InteractElement],
+) -> InteractError {
+    let mut message = if let Some(index) = selector.index {
+        format!(
             "selector {}=\"{}\"[{}] matched {} element(s)",
             selector.kind.as_str(),
             selector.value,
             index,
             count
-        ))
+        )
     } else {
-        InteractError::NotFound(format!(
+        format!(
             "selector {}=\"{}\" was not found on the screen",
             selector.kind.as_str(),
             selector.value
-        ))
+        )
+    };
+
+    if selector.kind == SelectorKind::Text && count == 0 {
+        let desc_selector = Selector {
+            kind: SelectorKind::Desc,
+            value: selector.value.clone(),
+            index: None,
+            exact: selector.exact,
+        };
+        let desc_matches = match_elements(elements, &desc_selector);
+        if let Some(first) = desc_matches.first() {
+            if desc_matches.len() == 1 {
+                let desc = first.desc.as_deref().unwrap_or(selector.value.as_str());
+                let _ = write!(message, " (1 element has desc=\"{desc}\"; use --desc)");
+            } else if selector.exact {
+                let _ = write!(
+                    message,
+                    " ({} elements have desc=\"{}\"; use --desc)",
+                    desc_matches.len(),
+                    selector.value
+                );
+            } else {
+                let _ = write!(
+                    message,
+                    " ({} elements match desc=\"{}\"; use --desc)",
+                    desc_matches.len(),
+                    selector.value
+                );
+            }
+        }
     }
+
+    InteractError::NotFound(message)
 }
 
 /// Deterministic local interaction engine owning generational snapshot refs (`seq`, `e0..eN`).
@@ -2531,7 +2567,7 @@ impl<B: InteractBackend> InteractEngine<B> {
             }
             if let Some(count) = selector_missing(&live.elements) {
                 if is_chrome_or_ime_only_screen(platform, live.app.as_deref(), &live.elements) {
-                    return Err(selector_not_found_error(selector, count));
+                    return Err(selector_not_found_error(selector, count, &live.elements));
                 }
             }
             let _ = self.adopt_raw_screen(live);
@@ -2541,13 +2577,12 @@ impl<B: InteractBackend> InteractEngine<B> {
         })?;
         let matches = match_elements(&screen.elements, selector);
         let picked = if let Some(index) = selector.index {
-            matches
-                .get(index)
-                .copied()
-                .ok_or_else(|| selector_not_found_error(selector, matches.len()))?
+            matches.get(index).copied().ok_or_else(|| {
+                selector_not_found_error(selector, matches.len(), &screen.elements)
+            })?
         } else {
             match matches.len() {
-                0 => return Err(selector_not_found_error(selector, 0)),
+                0 => return Err(selector_not_found_error(selector, 0, &screen.elements)),
                 1 => matches[0],
                 count => {
                     return Err(InteractError::AmbiguousMatch {
@@ -6600,5 +6635,108 @@ mod tests {
         assert!(lower_idx < sticky_idx);
         assert_eq!(eq_occ[lower_idx], Some(sticky_idx));
         assert_eq!(eq_occ[sticky_idx], None);
+    }
+
+    #[test]
+    fn text_selector_not_found_hints_desc_when_content_description_matches() {
+        let not_found_msg = |err: InteractError| match err {
+            InteractError::NotFound(msg) => msg,
+            other => panic!("expected InteractError::NotFound, got {other:?}"),
+        };
+        let elements = vec![
+            sample_el(
+                "",
+                Some("Close"),
+                None,
+                "android.view.View",
+                [975, 209, 42, 42],
+            ),
+            sample_el(
+                "",
+                Some("Share"),
+                None,
+                "android.view.View",
+                [100, 200, 48, 48],
+            ),
+            sample_el(
+                "",
+                Some("Share"),
+                None,
+                "android.view.View",
+                [200, 200, 48, 48],
+            ),
+            sample_el(
+                "Item",
+                None,
+                None,
+                "android.widget.Button",
+                [100, 300, 200, 80],
+            ),
+        ];
+        let mut engine = InteractEngine::new(MockBackend::new(Platform::Android, elements));
+
+        let err = engine
+            .resolve_target(&Target::Selector(Selector::text("Close")))
+            .expect_err("text selector stays strict to visible text");
+        assert_eq!(
+            not_found_msg(err),
+            "selector text=\"Close\" was not found on the screen (1 element has desc=\"Close\"; use --desc)"
+        );
+
+        let case_err = engine
+            .resolve_target(&Target::Selector(Selector::text("close")))
+            .expect_err("case-insensitive desc match still hints actual desc");
+        assert_eq!(
+            not_found_msg(case_err),
+            "selector text=\"close\" was not found on the screen (1 element has desc=\"Close\"; use --desc)"
+        );
+
+        let multi_err = engine
+            .resolve_target(&Target::Selector(Selector::text("Share")))
+            .expect_err("multiple desc matches report count");
+        assert_eq!(
+            not_found_msg(multi_err),
+            "selector text=\"Share\" was not found on the screen (2 elements have desc=\"Share\"; use --desc)"
+        );
+
+        let substr_err = engine
+            .resolve_target(&Target::Selector(Selector::text("har").with_exact(false)))
+            .expect_err("non-exact multi desc match reports match wording");
+        assert_eq!(
+            not_found_msg(substr_err),
+            "selector text=\"har\" was not found on the screen (2 elements match desc=\"har\"; use --desc)"
+        );
+
+        let indexed_zero_err = engine
+            .resolve_target(&Target::Selector(Selector::text("Close").with_index(0)))
+            .expect_err("indexed text selector with zero text matches still hints desc");
+        assert_eq!(
+            not_found_msg(indexed_zero_err),
+            "selector text=\"Close\"[0] matched 0 element(s) (1 element has desc=\"Close\"; use --desc)"
+        );
+
+        let indexed_oob_err = engine
+            .resolve_target(&Target::Selector(Selector::text("Item").with_index(2)))
+            .expect_err("out-of-bounds text match must not falsely hint desc");
+        assert_eq!(
+            not_found_msg(indexed_oob_err),
+            "selector text=\"Item\"[2] matched 1 element(s)"
+        );
+
+        let missing_err = engine
+            .resolve_target(&Target::Selector(Selector::text("Missing")))
+            .expect_err("no desc match leaves error unchanged");
+        assert_eq!(
+            not_found_msg(missing_err),
+            "selector text=\"Missing\" was not found on the screen"
+        );
+
+        let desc_missing_err = engine
+            .resolve_target(&Target::Selector(Selector::desc("Missing")))
+            .expect_err("desc selector does not hint itself");
+        assert_eq!(
+            not_found_msg(desc_missing_err),
+            "selector desc=\"Missing\" was not found on the screen"
+        );
     }
 }
