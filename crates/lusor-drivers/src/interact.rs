@@ -146,9 +146,10 @@ impl InteractElement {
         let cx = js_round_midpoint(i64::from(x), i64::from(x) + i64::from(w));
         let cy = js_round_midpoint(i64::from(y), i64::from(y) + i64::from(h));
         if let Some(size) = screen {
+            // INVARIANT: zero-sized screen means size unavailable; known positive screen bounds are exclusive on right/bottom edges.
             if size.width > 0
                 && size.height > 0
-                && (cx < 0 || cy < 0 || cx > i64::from(size.width) || cy > i64::from(size.height))
+                && (cx < 0 || cy < 0 || cx >= i64::from(size.width) || cy >= i64::from(size.height))
             {
                 return None;
             }
@@ -3222,6 +3223,59 @@ mod tests {
             el.frame_center(Some(ScreenSize::new(1080, 2400))),
             Some(Point { x: 12, y: 23 })
         );
+    }
+
+    #[test]
+    fn frame_center_rejects_out_of_bounds_screen_edge_pixels() {
+        let screen = Some(ScreenSize::new(100, 200));
+
+        let right_edge = sample_el(
+            "Right edge",
+            None,
+            None,
+            "android.widget.Button",
+            [99, 50, 1, 30],
+        );
+        assert_eq!(right_edge.frame_center(screen), None);
+
+        let bottom_edge = sample_el(
+            "Bottom edge",
+            None,
+            None,
+            "android.widget.Button",
+            [10, 199, 30, 1],
+        );
+        assert_eq!(bottom_edge.frame_center(screen), None);
+
+        let nearby = sample_el(
+            "Visible",
+            None,
+            None,
+            "android.widget.Button",
+            [98, 40, 2, 20],
+        );
+        assert_eq!(nearby.frame_center(screen), Some(Point { x: 99, y: 50 }));
+        assert_eq!(nearby.frame_center(None), Some(Point { x: 99, y: 50 }));
+    }
+
+    #[test]
+    fn frame_center_preserves_unknown_size_fallback() {
+        let button = sample_el(
+            "Submit",
+            None,
+            None,
+            "android.widget.Button",
+            [10, 20, 30, 40],
+        );
+        assert_eq!(
+            button.frame_center(Some(ScreenSize::new(0, 100))),
+            Some(Point { x: 25, y: 40 })
+        );
+        assert_eq!(
+            button.frame_center(Some(ScreenSize::new(100, 0))),
+            Some(Point { x: 25, y: 40 })
+        );
+        assert_eq!(button.frame_center(None), Some(Point { x: 25, y: 40 }));
     }
 
     #[test]
