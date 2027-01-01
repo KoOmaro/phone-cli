@@ -816,6 +816,7 @@ fn validate_map_header(map: &AppMap, strict: bool, errors: &mut Vec<ValidationIs
             ),
         });
     }
+    check_field_pii(&map.platform, "platform", errors);
 
     if let Some(sid) = map.session_id.as_deref() {
         if !sid.trim().is_empty() {
@@ -961,6 +962,8 @@ fn validate_map_edges(
             });
         }
         check_field_pii(&edge.app, &format!("{base}.app"), errors);
+        check_field_pii(&edge.action.verb, &format!("{base}.action.verb"), errors);
+        check_field_pii(&edge.action.kind, &format!("{base}.action.kind"), errors);
         check_field_pii(&edge.action.value, &format!("{base}.action.value"), errors);
     }
 }
@@ -979,6 +982,9 @@ pub fn sanitize_app_map(map: &mut AppMap, drop_points: bool) -> SanitizeStats {
         *app = clean;
         stats.redactions += count;
     }
+    let (clean_platform, platform_redactions) = redact_pii_and_secrets(&map.platform);
+    map.platform = clean_platform;
+    stats.redactions += platform_redactions;
 
     let (new_screens, key_remap) = sanitize_screens(map.screens.drain(..), &mut stats);
     let new_edges = sanitize_edges(map.edges.drain(..), &key_remap, drop_points, &mut stats);
@@ -1084,14 +1090,16 @@ where
             continue;
         }
         let (clean_app, c0) = redact_pii_and_secrets(&edge.app);
-        let (clean_val, c1) = redact_pii_and_secrets(&edge.action.value);
-        stats.redactions += c0 + c1;
+        let (clean_verb, c1) = redact_pii_and_secrets(&edge.action.verb);
+        let (clean_kind, c2) = redact_pii_and_secrets(&edge.action.kind);
+        let (clean_val, c3) = redact_pii_and_secrets(&edge.action.value);
+        stats.redactions += c0 + c1 + c2 + c3;
 
         let dedup_key = (
             new_from.clone(),
             clean_app.clone(),
-            edge.action.verb.clone(),
-            edge.action.kind.clone(),
+            clean_verb.clone(),
+            clean_kind.clone(),
             clean_val.clone(),
             new_to.clone(),
         );
@@ -1104,8 +1112,8 @@ where
                 from: new_from,
                 app: clean_app,
                 action: AppMapAction {
-                    verb: edge.action.verb,
-                    kind: edge.action.kind,
+                    verb: clean_verb,
+                    kind: clean_kind,
                     value: clean_val,
                 },
                 to: new_to,
@@ -4725,6 +4733,220 @@ mod tests {
             report.valid,
             "chrome:v1 strict validation failed: {:?}",
             report.errors
+        );
+    }
+
+    fn make_two_screen_map(platform: &str, edges: Vec<AppMapEdge>) -> AppMap {
+        let app = "com.example.shop";
+        let home_key = app_map_key(app, "Home", "chrome:v1|a=btn:continue");
+        let account_key = app_map_key(app, "Account", "chrome:v1|h=back");
+        AppMap {
+            schema_version: APP_MAP_SCHEMA_VERSION,
+            app: Some(app.to_string()),
+            platform: platform.to_string(),
+            sanitized: true,
+            session_id: None,
+            screens: vec![
+                AppMapScreen {
+                    key: home_key,
+                    app: app.to_string(),
+                    title: "Home".to_string(),
+                    layout: "chrome:v1|a=btn:continue".to_string(),
+                    controls: vec!["Continue".to_string()],
+                },
+                AppMapScreen {
+                    key: account_key,
+                    app: app.to_string(),
+                    title: "Account".to_string(),
+                    layout: "chrome:v1|h=back".to_string(),
+                    controls: vec!["Back".to_string()],
+                },
+            ],
+            edges,
+        }
+    }
+
+    #[test]
+    fn sanitize_and_strict_validate_edge_action_verb_with_pii_and_dedup() {
+        let app = "com.example.shop";
+        let from = app_map_key(app, "Home", "chrome:v1|a=btn:continue");
+        let to = app_map_key(app, "Account", "chrome:v1|h=back");
+        let mut map = make_two_screen_map(
+            "android",
+            vec![
+                AppMapEdge {
+                    from: from.clone(),
+                    app: app.to_string(),
+                    action: AppMapAction {
+                        verb: "tap qa+route@example.com".to_string(),
+                        kind: "label".to_string(),
+                        value: "Continue".to_string(),
+                    },
+                    to: to.clone(),
+                    count: 2,
+                },
+                AppMapEdge {
+                    from,
+                    app: app.to_string(),
+                    action: AppMapAction {
+                        verb: "tap bob@example.com".to_string(),
+                        kind: "label".to_string(),
+                        value: "Continue".to_string(),
+                    },
+                    to,
+                    count: 3,
+                },
+            ],
+        );
+
+        let before = validate_app_map(&map, true);
+        assert!(!before.valid);
+        assert_eq!(before.errors.len(), 2);
+        assert_eq!(before.errors[0].code, "pii_email");
+        assert_eq!(before.errors[0].path, "edges[0].action.verb");
+        assert_eq!(before.errors[1].code, "pii_email");
+        assert_eq!(before.errors[1].path, "edges[1].action.verb");
+        for issue in &before.errors {
+            assert!(!issue.message.contains("qa+route@example.com"));
+            assert!(!issue.message.contains("bob@example.com"));
+        }
+
+        let stats = sanitize_app_map(&mut map, true);
+        assert_eq!(stats.redactions, 2);
+        assert_eq!(stats.collapsed_edges, 1);
+        assert_eq!(map.edges.len(), 1);
+        assert_eq!(map.edges[0].action.verb, "tap [redacted-email]");
+        assert_eq!(map.edges[0].count, 5);
+
+        let after = validate_app_map(&map, true);
+        assert!(
+            after.valid,
+            "strict validation should pass after sanitizing verb: {:?}",
+            after.errors
+        );
+    }
+
+    #[test]
+    fn sanitize_and_strict_validate_edge_action_kind_with_secret_and_dedup() {
+        let app = "com.example.shop";
+        let from = app_map_key(app, "Home", "chrome:v1|a=btn:continue");
+        let to = app_map_key(app, "Account", "chrome:v1|h=back");
+        let mut map = make_two_screen_map(
+            "android",
+            vec![
+                AppMapEdge {
+                    from: from.clone(),
+                    app: app.to_string(),
+                    action: AppMapAction {
+                        verb: "tap".to_string(),
+                        kind: "label sk-test1234567890".to_string(),
+                        value: "Continue".to_string(),
+                    },
+                    to: to.clone(),
+                    count: 1,
+                },
+                AppMapEdge {
+                    from,
+                    app: app.to_string(),
+                    action: AppMapAction {
+                        verb: "tap".to_string(),
+                        kind: "label sk-prod9876543210".to_string(),
+                        value: "Continue".to_string(),
+                    },
+                    to,
+                    count: 4,
+                },
+            ],
+        );
+
+        let before = validate_app_map(&map, true);
+        assert!(!before.valid);
+        assert!(before
+            .errors
+            .iter()
+            .any(|e| e.code == "pii_secret" && e.path == "edges[0].action.kind"));
+        assert!(before
+            .errors
+            .iter()
+            .any(|e| e.code == "pii_secret" && e.path == "edges[1].action.kind"));
+        assert!(before
+            .errors
+            .iter()
+            .any(|e| e.code == "invalid_action_kind" && e.path == "edges[0].action.kind"));
+        for issue in &before.errors {
+            assert!(!issue.message.contains("sk-test1234567890"));
+            assert!(!issue.message.contains("sk-prod9876543210"));
+        }
+
+        let stats = sanitize_app_map(&mut map, true);
+        assert_eq!(stats.redactions, 2);
+        assert_eq!(stats.collapsed_edges, 1);
+        assert_eq!(map.edges.len(), 1);
+        assert_eq!(map.edges[0].action.kind, "label [redacted-secret]");
+        assert_eq!(map.edges[0].count, 5);
+
+        let after = validate_app_map(&map, true);
+        assert!(!after.valid);
+        assert_eq!(after.errors.len(), 1);
+        assert_eq!(after.errors[0].code, "invalid_action_kind");
+        assert_eq!(after.errors[0].path, "edges[0].action.kind");
+    }
+
+    #[test]
+    fn sanitize_and_strict_validate_platform_with_pii_and_clean_roundtrip() {
+        let app = "com.example.shop";
+        let from = app_map_key(app, "Home", "chrome:v1|a=btn:continue");
+        let to = app_map_key(app, "Account", "chrome:v1|h=back");
+        let mut dirty = make_two_screen_map("android qa+plat@example.com", vec![]);
+
+        let before = validate_app_map(&dirty, true);
+        assert!(!before.valid);
+        assert!(before
+            .errors
+            .iter()
+            .any(|e| e.code == "invalid_platform" && e.path == "platform"));
+        assert!(before
+            .errors
+            .iter()
+            .any(|e| e.code == "pii_email" && e.path == "platform"));
+        for issue in &before.errors {
+            assert!(!issue.message.contains("qa+plat@example.com"));
+        }
+
+        let stats = sanitize_app_map(&mut dirty, true);
+        assert_eq!(stats.redactions, 1);
+        assert_eq!(dirty.platform, "android [redacted-email]");
+
+        let after = validate_app_map(&dirty, true);
+        assert!(!after.valid);
+        assert_eq!(after.errors.len(), 1);
+        assert_eq!(after.errors[0].code, "invalid_platform");
+        assert_eq!(after.errors[0].path, "platform");
+
+        let mut clean = make_two_screen_map(
+            "ios",
+            vec![AppMapEdge {
+                from,
+                app: app.to_string(),
+                action: AppMapAction {
+                    verb: "tap".to_string(),
+                    kind: "label".to_string(),
+                    value: "Continue".to_string(),
+                },
+                to,
+                count: 1,
+            }],
+        );
+        let clean_stats = sanitize_app_map(&mut clean, true);
+        assert_eq!(clean_stats.redactions, 0);
+        assert_eq!(clean.platform, "ios");
+        assert_eq!(clean.edges[0].action.verb, "tap");
+        assert_eq!(clean.edges[0].action.kind, "label");
+        let clean_report = validate_app_map(&clean, true);
+        assert!(
+            clean_report.valid,
+            "clean map should validate strictly: {:?}",
+            clean_report.errors
         );
     }
 }
