@@ -150,6 +150,10 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 const USB_HANDSHAKE_RETRY_SETTLE: Duration = Duration::from_millis(75);
 const USB_DROP_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const USB_AUTH_RESYNC_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_HANDSHAKE_EXCHANGES: usize = 8;
+const MAX_USB_STALE_HANDSHAKE_FRAMES: usize = 64;
+const MAX_USB_SIGNATURE_ATTEMPTS: usize = 2;
 /// Short bounded timeout for passive USB Direct ADB readiness probes during `phone devices`.
 pub const USB_READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const FORM_FACTOR_PROBE_CMD: &str = r#"echo "ch=$(getprop ro.build.characteristics)"; echo "mf=$(getprop ro.product.manufacturer)"; echo "md=$(getprop ro.product.model)"; pm list features 2>/dev/null"#;
@@ -2744,6 +2748,12 @@ impl UsbAdbTransport {
         Ok(())
     }
 
+    fn restore_prefix_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes.iter().rev() {
+            self.in_buf.push_front(b);
+        }
+    }
+
     fn read_exact_usb_with_timeout(
         &mut self,
         dest: &mut [u8],
@@ -2760,6 +2770,7 @@ impl UsbAdbTransport {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.restore_prefix_bytes(&dest[..filled]);
                 return Err(DirectAdbError::Timeout(format!(
                     "USB bulk IN timed out after {}ms",
                     timeout.as_millis()
@@ -2772,6 +2783,7 @@ impl UsbAdbTransport {
                 Ok(buf) => buf,
                 Err(err) => {
                     if matches!(err, TransferError::Cancelled) && Instant::now() >= deadline {
+                        self.restore_prefix_bytes(&dest[..filled]);
                         return Err(DirectAdbError::Timeout(format!(
                             "USB bulk IN timed out after {}ms",
                             timeout.as_millis()
@@ -2840,6 +2852,45 @@ pub(crate) fn is_transient_usb_handshake_error(err: &DirectAdbError) -> bool {
     lower.contains("busy") || lower.contains("ebusy")
 }
 
+fn record_usb_stale_handshake_frame(drained_stale: &mut usize) -> Result<(), DirectAdbError> {
+    *drained_stale += 1;
+    if *drained_stale > MAX_USB_STALE_HANDSHAKE_FRAMES {
+        return Err(DirectAdbError::Protocol(format!(
+            "exceeded {MAX_USB_STALE_HANDSHAKE_FRAMES} stale USB frames during ADB handshake"
+        )));
+    }
+    Ok(())
+}
+
+enum UsbAuthResyncOutcome {
+    Token(Vec<u8>),
+    OtherPacket(AdbPacket),
+}
+
+fn drain_usb_queued_auth_token(
+    transport: &mut dyn AdbPacketTransport,
+    initial_token: Vec<u8>,
+    drained_stale: &mut usize,
+) -> Result<UsbAuthResyncOutcome, DirectAdbError> {
+    let mut latest_token = initial_token;
+    loop {
+        match transport.recv_packet_with_timeout(false, USB_AUTH_RESYNC_DRAIN_TIMEOUT) {
+            Ok(pkt) => match pkt.command {
+                A_CLSE | A_WRTE | A_OKAY => record_usb_stale_handshake_frame(drained_stale)?,
+                A_AUTH if pkt.arg0 == ADB_AUTH_TOKEN => {
+                    record_usb_stale_handshake_frame(drained_stale)?;
+                    latest_token = pkt.data;
+                }
+                _ => return Ok(UsbAuthResyncOutcome::OtherPacket(pkt)),
+            },
+            Err(DirectAdbError::Timeout(_)) => {
+                return Ok(UsbAuthResyncOutcome::Token(latest_token));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Performs a passive, non-intrusive ADB readiness probe (`CNXN` + signature-only `AUTH`).
 ///
 /// Never sends `AUTH(RSAPUBLICKEY)` so unauthorized phones are never prompted during
@@ -2855,9 +2906,22 @@ pub(crate) fn probe_readiness_over_transport(
         host_banner,
     ))?;
 
-    let mut sent_signature = false;
-    for _ in 0..8 {
-        let pkt = transport.recv_packet(false)?;
+    let is_usb = transport.transport_kind() == DirectAdbTransportKind::Usb;
+    let max_sig_attempts = if is_usb {
+        MAX_USB_SIGNATURE_ATTEMPTS
+    } else {
+        1
+    };
+    let mut sig_attempts = 0usize;
+    let mut handshake_exchanges = 0usize;
+    let mut drained_stale = 0usize;
+    let mut pending_pkt: Option<AdbPacket> = None;
+
+    while handshake_exchanges < MAX_HANDSHAKE_EXCHANGES || pending_pkt.is_some() {
+        let pkt = match pending_pkt.take() {
+            Some(pkt) => pkt,
+            None => transport.recv_packet(false)?,
+        };
         match pkt.command {
             A_CNXN => {
                 let banner = AdbBannerInfo::parse(&pkt.data);
@@ -2867,14 +2931,9 @@ pub(crate) fn probe_readiness_over_transport(
                 });
             }
             A_AUTH => {
+                handshake_exchanges += 1;
                 if pkt.arg0 != ADB_AUTH_TOKEN {
                     return Ok(DirectUsbReadiness::detected());
-                }
-                if sent_signature {
-                    return Ok(DirectUsbReadiness {
-                        state: AdbDeviceState::Unauthorized,
-                        banner: None,
-                    });
                 }
                 let Some(adb_key) = key else {
                     return Ok(DirectUsbReadiness {
@@ -2882,11 +2941,36 @@ pub(crate) fn probe_readiness_over_transport(
                         banner: None,
                     });
                 };
-                let sig = adb_key.sign_auth_token(&pkt.data)?;
+                if sig_attempts >= max_sig_attempts {
+                    return Ok(DirectUsbReadiness {
+                        state: AdbDeviceState::Unauthorized,
+                        banner: None,
+                    });
+                }
+                let token = if is_usb && sig_attempts > 0 {
+                    match drain_usb_queued_auth_token(transport, pkt.data, &mut drained_stale)? {
+                        UsbAuthResyncOutcome::Token(latest) => latest,
+                        UsbAuthResyncOutcome::OtherPacket(next_pkt) => {
+                            pending_pkt = Some(next_pkt);
+                            continue;
+                        }
+                    }
+                } else {
+                    pkt.data
+                };
+                let sig = adb_key.sign_auth_token(&token)?;
                 transport.send_packet(&AdbPacket::auth_signature(sig))?;
-                sent_signature = true;
+                sig_attempts += 1;
             }
-            A_CLSE => {}
+            A_CLSE | A_WRTE | A_OKAY if is_usb => {
+                drained_stale += 1;
+                if drained_stale > MAX_USB_STALE_HANDSHAKE_FRAMES {
+                    return Ok(DirectUsbReadiness::detected());
+                }
+            }
+            A_CLSE => {
+                handshake_exchanges += 1;
+            }
             _ => return Ok(DirectUsbReadiness::detected()),
         }
     }
@@ -3002,12 +3086,18 @@ impl AdbPacketTransport for UsbAdbTransport {
         if !data.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.restore_prefix_bytes(&hdr_buf);
                 return Err(DirectAdbError::Timeout(format!(
                     "USB ADB read timed out after {}ms",
                     timeout.as_millis()
                 )));
             }
-            self.read_exact_usb_with_timeout(&mut data, remaining)?;
+            if let Err(err) = self.read_exact_usb_with_timeout(&mut data, remaining) {
+                if matches!(err, DirectAdbError::Timeout(_)) {
+                    self.restore_prefix_bytes(&hdr_buf);
+                }
+                return Err(err);
+            }
         }
         if verify_checksum {
             let actual = adb_payload_checksum(&data);
@@ -3380,6 +3470,77 @@ pub enum TlsServerCertPolicy {
     Pinned([u8; 32]),
 }
 
+struct HandshakeState {
+    allow_usb_stale_drain: bool,
+    max_sig_attempts: usize,
+    sig_attempts: usize,
+    sent_pubkey: bool,
+    upgraded_tls: bool,
+    drained_stale: usize,
+}
+
+impl HandshakeState {
+    fn new(kind: DirectAdbTransportKind, policy: HandshakePolicy) -> Self {
+        let allow_usb_stale_drain = kind == DirectAdbTransportKind::Usb && !policy.require_tls;
+        Self {
+            allow_usb_stale_drain,
+            max_sig_attempts: if allow_usb_stale_drain {
+                MAX_USB_SIGNATURE_ATTEMPTS
+            } else {
+                1
+            },
+            sig_attempts: 0,
+            sent_pubkey: false,
+            upgraded_tls: false,
+            drained_stale: 0,
+        }
+    }
+
+    fn handle_auth(
+        &mut self,
+        transport: &mut dyn AdbPacketTransport,
+        pkt: AdbPacket,
+        key: &AdbKeyPair,
+        require_tls: bool,
+    ) -> Result<Option<AdbPacket>, DirectAdbError> {
+        if require_tls && !self.upgraded_tls {
+            return Err(DirectAdbError::Tls(
+                "Wireless Debugging peer attempted plaintext AUTH without STLS TLS 1.3 upgrade; refusing downgrade"
+                    .to_string(),
+            ));
+        }
+        if pkt.arg0 != ADB_AUTH_TOKEN {
+            return Err(DirectAdbError::Auth(format!(
+                "unexpected AUTH subtype {} from device",
+                pkt.arg0
+            )));
+        }
+        if self.sig_attempts < self.max_sig_attempts {
+            let token = if self.allow_usb_stale_drain && self.sig_attempts > 0 {
+                match drain_usb_queued_auth_token(transport, pkt.data, &mut self.drained_stale)? {
+                    UsbAuthResyncOutcome::Token(latest) => latest,
+                    UsbAuthResyncOutcome::OtherPacket(next_pkt) => return Ok(Some(next_pkt)),
+                }
+            } else {
+                pkt.data
+            };
+            let sig = key.sign_auth_token(&token)?;
+            transport.send_packet(&AdbPacket::auth_signature(sig))?;
+            self.sig_attempts += 1;
+            return Ok(None);
+        }
+        if !self.sent_pubkey {
+            let pubkey_line = key.android_pubkey_line()?;
+            transport.send_packet(&AdbPacket::auth_pubkey(&pubkey_line))?;
+            self.sent_pubkey = true;
+            return Ok(None);
+        }
+        Err(DirectAdbError::Auth(
+            "device rejected ADB public key; tap Allow USB Debugging on the phone".to_string(),
+        ))
+    }
+}
+
 /// Handshake TLS policy for [`DirectAdbSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HandshakePolicy {
@@ -3600,15 +3761,18 @@ impl DirectAdbSession {
             host_banner,
         ))?;
 
-        let mut sent_signature = false;
-        let mut sent_pubkey = false;
-        let mut upgraded_tls = false;
+        let mut state = HandshakeState::new(transport.transport_kind(), policy);
+        let mut handshake_exchanges = 0usize;
+        let mut pending_pkt: Option<AdbPacket> = None;
 
-        for _ in 0..8 {
-            let pkt = transport.recv_packet(false)?;
+        while handshake_exchanges < MAX_HANDSHAKE_EXCHANGES || pending_pkt.is_some() {
+            let pkt = match pending_pkt.take() {
+                Some(pkt) => pkt,
+                None => transport.recv_packet(false)?,
+            };
             match pkt.command {
                 A_CNXN => {
-                    if policy.require_tls && !upgraded_tls {
+                    if policy.require_tls && !state.upgraded_tls {
                         return Err(DirectAdbError::Tls(
                             "Wireless Debugging peer attempted plaintext CNXN without STLS TLS 1.3 upgrade; refusing downgrade (set PHONE_CLI_ADB_ALLOW_PLAINTEXT_TCP=1 only for legacy plaintext TCP targets)"
                                 .to_string(),
@@ -3628,7 +3792,8 @@ impl DirectAdbSession {
                     });
                 }
                 A_STLS => {
-                    if upgraded_tls {
+                    handshake_exchanges += 1;
+                    if state.upgraded_tls {
                         return Err(DirectAdbError::Protocol(
                             "peer requested duplicate STLS upgrade".to_string(),
                         ));
@@ -3638,39 +3803,17 @@ impl DirectAdbSession {
                     }
                     transport.send_packet(&AdbPacket::stls())?;
                     transport.upgrade_to_tls(key, policy.tls_cert_policy)?;
-                    upgraded_tls = true;
+                    state.upgraded_tls = true;
                 }
                 A_AUTH => {
-                    if policy.require_tls && !upgraded_tls {
-                        return Err(DirectAdbError::Tls(
-                            "Wireless Debugging peer attempted plaintext AUTH without STLS TLS 1.3 upgrade; refusing downgrade"
-                                .to_string(),
-                        ));
-                    }
-                    if pkt.arg0 != ADB_AUTH_TOKEN {
-                        return Err(DirectAdbError::Auth(format!(
-                            "unexpected AUTH subtype {} from device",
-                            pkt.arg0
-                        )));
-                    }
-                    if !sent_signature {
-                        let sig = key.sign_auth_token(&pkt.data)?;
-                        transport.send_packet(&AdbPacket::auth_signature(sig))?;
-                        sent_signature = true;
-                    } else if !sent_pubkey {
-                        let pubkey_line = key.android_pubkey_line()?;
-                        transport.send_packet(&AdbPacket::auth_pubkey(&pubkey_line))?;
-                        sent_pubkey = true;
-                    } else {
-                        return Err(DirectAdbError::Auth(
-                            "device rejected ADB public key; tap Allow USB Debugging on the phone"
-                                .to_string(),
-                        ));
-                    }
+                    handshake_exchanges += 1;
+                    pending_pkt =
+                        state.handle_auth(transport.as_mut(), pkt, key, policy.require_tls)?;
                 }
-                A_CLSE => {
-                    // Stale CLSE from a previous session on USB bulk endpoints can arrive before CNXN.
+                A_CLSE | A_WRTE | A_OKAY if state.allow_usb_stale_drain => {
+                    record_usb_stale_handshake_frame(&mut state.drained_stale)?;
                 }
+                A_CLSE => handshake_exchanges += 1,
                 other => {
                     return Err(DirectAdbError::Protocol(format!(
                         "unexpected ADB command 0x{other:08x} during handshake"
@@ -3726,6 +3869,7 @@ impl DirectAdbSession {
             .send_packet(&AdbPacket::open(local_id, destination))?;
 
         let verify = self.verify_incoming_checksum();
+        let mut drained_stale = 0usize;
         loop {
             let pkt = self.transport.recv_packet(verify)?;
             match pkt.command {
@@ -3734,6 +3878,17 @@ impl DirectAdbSession {
                     return Err(DirectAdbError::StreamClosed(format!(
                         "device refused ADB stream \"{destination}\""
                     )));
+                }
+                A_WRTE if pkt.arg1 != local_id => {
+                    drained_stale += 1;
+                    if drained_stale > MAX_USB_STALE_HANDSHAKE_FRAMES {
+                        return Err(DirectAdbError::Protocol(format!(
+                            "exceeded {MAX_USB_STALE_HANDSHAKE_FRAMES} stale WRTE frames while opening \"{destination}\""
+                        )));
+                    }
+                    if pkt.arg0 != 0 {
+                        let _ = self.transport.send_packet(&AdbPacket::clse(0, pkt.arg0));
+                    }
                 }
                 A_CLSE | A_OKAY => {}
                 other => {
@@ -3800,6 +3955,7 @@ impl DirectAdbSession {
         remote_id: u32,
     ) -> Result<Option<Vec<u8>>, DirectAdbError> {
         let verify = self.verify_incoming_checksum();
+        let mut drained_stale = 0usize;
         loop {
             let pkt = self.transport.recv_packet(verify)?;
             match pkt.command {
@@ -3813,6 +3969,17 @@ impl DirectAdbSession {
                         .transport
                         .send_packet(&AdbPacket::clse(local_id, remote_id));
                     return Ok(None);
+                }
+                A_WRTE => {
+                    drained_stale += 1;
+                    if drained_stale > MAX_USB_STALE_HANDSHAKE_FRAMES {
+                        return Err(DirectAdbError::Protocol(format!(
+                            "exceeded {MAX_USB_STALE_HANDSHAKE_FRAMES} stale WRTE frames on open stream"
+                        )));
+                    }
+                    if pkt.arg0 != 0 {
+                        let _ = self.transport.send_packet(&AdbPacket::clse(0, pkt.arg0));
+                    }
                 }
                 A_OKAY | A_CLSE => {}
                 other => {
@@ -3839,6 +4006,7 @@ impl DirectAdbSession {
     ) -> Result<Option<Vec<u8>>, DirectAdbError> {
         let verify = self.verify_incoming_checksum();
         let deadline = Instant::now() + timeout;
+        let mut drained_stale = 0usize;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -3859,6 +4027,17 @@ impl DirectAdbSession {
                         .transport
                         .send_packet(&AdbPacket::clse(local_id, remote_id));
                     return Ok(None);
+                }
+                A_WRTE => {
+                    drained_stale += 1;
+                    if drained_stale > MAX_USB_STALE_HANDSHAKE_FRAMES {
+                        return Err(DirectAdbError::Protocol(format!(
+                            "exceeded {MAX_USB_STALE_HANDSHAKE_FRAMES} stale WRTE frames on open stream"
+                        )));
+                    }
+                    if pkt.arg0 != 0 {
+                        let _ = self.transport.send_packet(&AdbPacket::clse(0, pkt.arg0));
+                    }
                 }
                 A_OKAY | A_CLSE => {}
                 other => {
@@ -4625,6 +4804,7 @@ impl DirectAdbStream<'_> {
             return Ok(None);
         }
         let verify = self.session.verify_incoming_checksum();
+        let mut drained_stale = 0usize;
         loop {
             let pkt = self.session.transport.recv_packet(verify)?;
             match pkt.command {
@@ -4641,6 +4821,20 @@ impl DirectAdbStream<'_> {
                         .transport
                         .send_packet(&AdbPacket::clse(self.local_id, self.remote_id));
                     return Ok(None);
+                }
+                A_WRTE => {
+                    drained_stale += 1;
+                    if drained_stale > MAX_USB_STALE_HANDSHAKE_FRAMES {
+                        return Err(DirectAdbError::Protocol(format!(
+                            "exceeded {MAX_USB_STALE_HANDSHAKE_FRAMES} stale WRTE frames on open stream"
+                        )));
+                    }
+                    if pkt.arg0 != 0 {
+                        let _ = self
+                            .session
+                            .transport
+                            .send_packet(&AdbPacket::clse(0, pkt.arg0));
+                    }
                 }
                 A_OKAY | A_CLSE => {}
                 other => {
@@ -5160,6 +5354,7 @@ mod tests {
     struct MockAdbTransport {
         tx: mpsc::Sender<AdbPacket>,
         rx: mpsc::Receiver<AdbPacket>,
+        kind: DirectAdbTransportKind,
     }
 
     impl AdbPacketTransport for MockAdbTransport {
@@ -5175,12 +5370,24 @@ mod tests {
                 .map_err(|_| DirectAdbError::Timeout("mock recv timed out".to_string()))
         }
 
+        fn recv_packet_with_timeout(
+            &mut self,
+            _verify_checksum: bool,
+            timeout: Duration,
+        ) -> Result<AdbPacket, DirectAdbError> {
+            self.rx
+                .recv_timeout(timeout)
+                .map_err(|_| DirectAdbError::Timeout("mock recv timed out".to_string()))
+        }
+
         fn transport_kind(&self) -> DirectAdbTransportKind {
-            DirectAdbTransportKind::Mock
+            self.kind
         }
     }
 
-    fn mock_transport_pair() -> (
+    fn mock_transport_pair_with_kind(
+        kind: DirectAdbTransportKind,
+    ) -> (
         MockAdbTransport,
         mpsc::Sender<AdbPacket>,
         mpsc::Receiver<AdbPacket>,
@@ -5191,10 +5398,19 @@ mod tests {
             MockAdbTransport {
                 tx: c2s_tx,
                 rx: s2c_rx,
+                kind,
             },
             s2c_tx,
             c2s_rx,
         )
+    }
+
+    fn mock_transport_pair() -> (
+        MockAdbTransport,
+        mpsc::Sender<AdbPacket>,
+        mpsc::Receiver<AdbPacket>,
+    ) {
+        mock_transport_pair_with_kind(DirectAdbTransportKind::Mock)
     }
 
     #[test]
@@ -6989,5 +7205,407 @@ mod tests {
                 "shell:input keyevent 66".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn usb_handshake_drains_bounded_stale_wrte_okay_clse_frames_before_cnxn() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+        let expected_key = key.clone();
+        let (transport, s2c, c2s) = mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+
+        for i in 0..4u32 {
+            s2c.send(AdbPacket::wrte(10 + i, 1, b"stale-payload".to_vec()))
+                .expect("queue stale WRTE");
+            s2c.send(AdbPacket::okay(10 + i, 1))
+                .expect("queue stale OKAY");
+            s2c.send(AdbPacket::clse(10 + i, 1))
+                .expect("queue stale CLSE");
+        }
+
+        let server = thread::spawn(move || {
+            let cnxn = c2s.recv().expect("client CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+
+            let token = vec![0x77u8; 20];
+            s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, token.clone()))
+                .expect("send AUTH token");
+
+            let sig = c2s.recv().expect("client AUTH signature");
+            assert_eq!(sig.command, A_AUTH);
+            assert_eq!(sig.arg0, ADB_AUTH_SIGNATURE);
+            expected_key
+                .verify_auth_token(&token, &sig.data)
+                .expect("valid token signature");
+
+            s2c.send(AdbPacket::cnxn(
+                A_VERSION,
+                4096,
+                "device::ro.product.model=vivo_1935;ro.product.device=1935",
+            ))
+            .expect("send CNXN");
+        });
+
+        let session =
+            DirectAdbSession::handshake(Box::new(transport), "USBSTALE1".to_string(), &key)
+                .expect("USB handshake must drain stale WRTE/OKAY/CLSE frames");
+        server.join().expect("server thread");
+        assert_eq!(session.banner().model.as_deref(), Some("vivo_1935"));
+
+        // Exceeding MAX_USB_STALE_HANDSHAKE_FRAMES must fail cleanly instead of spinning.
+        let (flood_transport, flood_s2c, flood_c2s) =
+            mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        let flood_limit = u32::try_from(MAX_USB_STALE_HANDSHAKE_FRAMES).expect("stale cap fits");
+        for i in 0..=flood_limit {
+            flood_s2c
+                .send(AdbPacket::wrte(i + 1, 1, b"flood".to_vec()))
+                .expect("queue flood WRTE");
+        }
+        let err =
+            DirectAdbSession::handshake(Box::new(flood_transport), "USBFLOOD".to_string(), &key)
+                .expect_err("excessive stale USB frames must fail with protocol error");
+        let _ = flood_c2s.recv();
+        assert!(
+            matches!(err, DirectAdbError::Protocol(_))
+                && err.to_string().contains("stale USB frames"),
+            "expected bounded stale USB frame protocol error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn usb_handshake_recovers_from_stale_buffered_auth_tokens() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        // 1. Stale buffered AUTH(TOKEN) followed by fresh AUTH(TOKEN) with no extra regeneration.
+        let expected_key_1 = key.clone();
+        let (transport1, s2c1, c2s1) = mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        let stale_tok = vec![0xAAu8; 20];
+        let fresh_tok = vec![0xBBu8; 20];
+        s2c1.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, stale_tok.clone()))
+            .expect("queue stale token");
+        let fresh_tok_srv = fresh_tok.clone();
+        let srv1 = thread::spawn(move || {
+            let cnxn = c2s1.recv().expect("client CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c1.send(AdbPacket::new(
+                A_AUTH,
+                ADB_AUTH_TOKEN,
+                0,
+                fresh_tok_srv.clone(),
+            ))
+            .expect("send fresh token");
+
+            let sig1 = c2s1.recv().expect("first signature (for stale token)");
+            assert_eq!(sig1.command, A_AUTH);
+            assert_eq!(sig1.arg0, ADB_AUTH_SIGNATURE);
+            expected_key_1
+                .verify_auth_token(&stale_tok, &sig1.data)
+                .expect("sig1 signed stale token");
+
+            let sig2 = c2s1.recv().expect("second signature (for fresh token)");
+            assert_eq!(sig2.command, A_AUTH);
+            assert_eq!(sig2.arg0, ADB_AUTH_SIGNATURE);
+            expected_key_1
+                .verify_auth_token(&fresh_tok_srv, &sig2.data)
+                .expect("sig2 signed fresh token");
+
+            s2c1.send(AdbPacket::cnxn(
+                A_VERSION,
+                4096,
+                "device::ro.product.model=vivo_1935",
+            ))
+            .expect("send CNXN");
+        });
+        let sess1 =
+            DirectAdbSession::handshake(Box::new(transport1), "USB_AUTH1".to_string(), &key)
+                .expect("USB handshake should recover from stale buffered AUTH token");
+        srv1.join().expect("srv1");
+        assert_eq!(sess1.banner().model.as_deref(), Some("vivo_1935"));
+
+        // 2. Full adbd pipeline lag: stale token in FIFO causes sig1 to fail against tok1 and
+        //    adbd queues tok2; USB resync drains to tok2 and completes with signature auth.
+        let expected_key_2 = key.clone();
+        let (transport2, s2c2, c2s2) = mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        let tok0 = vec![0x10u8; 20];
+        let tok1 = vec![0x20u8; 20];
+        let tok2 = vec![0x30u8; 20];
+        s2c2.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, tok0))
+            .expect("queue stale tok0");
+        let srv2 = thread::spawn(move || {
+            let cnxn = c2s2.recv().expect("client CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c2.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, tok1.clone()))
+                .expect("send tok1");
+
+            let sig1 = c2s2.recv().expect("sig1 for stale tok0");
+            assert_eq!(sig1.command, A_AUTH);
+            assert_eq!(sig1.arg0, ADB_AUTH_SIGNATURE);
+            assert!(expected_key_2.verify_auth_token(&tok1, &sig1.data).is_err());
+
+            // Like real adbd, failed signature verification emits a fresh tok2.
+            s2c2.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, tok2.clone()))
+                .expect("send tok2");
+
+            let sig2 = c2s2.recv().expect("sig2 for drained latest tok2");
+            assert_eq!(sig2.command, A_AUTH);
+            assert_eq!(sig2.arg0, ADB_AUTH_SIGNATURE);
+            expected_key_2
+                .verify_auth_token(&tok2, &sig2.data)
+                .expect("sig2 must match drained tok2");
+
+            s2c2.send(AdbPacket::cnxn(
+                A_VERSION,
+                4096,
+                "device::ro.product.model=vivo_1935_resynced",
+            ))
+            .expect("send CNXN");
+        });
+        let sess2 =
+            DirectAdbSession::handshake(Box::new(transport2), "USB_AUTH2".to_string(), &key)
+                .expect("USB handshake should resync 1-token adbd pipeline lag");
+        srv2.join().expect("srv2");
+        assert_eq!(sess2.banner().model.as_deref(), Some("vivo_1935_resynced"));
+    }
+
+    #[test]
+    fn usb_handshake_rejects_persistent_key_denial() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+        let (transport3, s2c3, c2s3) = mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        let srv3 = thread::spawn(move || {
+            let cnxn = c2s3.recv().expect("client CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+
+            s2c3.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x01; 20]))
+                .expect("tok1");
+            let sig1 = c2s3.recv().expect("sig1");
+            assert_eq!(sig1.arg0, ADB_AUTH_SIGNATURE);
+
+            s2c3.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x02; 20]))
+                .expect("tok2");
+            let sig2 = c2s3.recv().expect("sig2");
+            assert_eq!(sig2.arg0, ADB_AUTH_SIGNATURE);
+
+            s2c3.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x03; 20]))
+                .expect("tok3");
+            let pubkey = c2s3.recv().expect("pubkey");
+            assert_eq!(pubkey.command, A_AUTH);
+            assert_eq!(pubkey.arg0, ADB_AUTH_RSAPUBLICKEY);
+
+            s2c3.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x04; 20]))
+                .expect("reject pubkey");
+        });
+        let err = DirectAdbSession::handshake(Box::new(transport3), "USB_REJECT".to_string(), &key)
+            .expect_err("persistent USB key rejection must return Auth error");
+        srv3.join().expect("srv3");
+        assert!(
+            matches!(err, DirectAdbError::Auth(_))
+                && err.to_string().contains("device rejected ADB public key"),
+            "expected key rejection Auth error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn non_usb_handshake_rejects_stale_wrte_and_preserves_require_tls_refusal() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        // 1. TCP transport must reject unexpected A_WRTE during handshake immediately.
+        let (tcp_transport, tcp_s2c, tcp_c2s) =
+            mock_transport_pair_with_kind(DirectAdbTransportKind::Tcp);
+        tcp_s2c
+            .send(AdbPacket::wrte(10, 1, b"unexpected".to_vec()))
+            .expect("queue WRTE");
+        let err = DirectAdbSession::handshake_with_policy(
+            Box::new(tcp_transport),
+            "127.0.0.1:5555".to_string(),
+            &key,
+            HandshakePolicy::default(),
+        )
+        .expect_err("TCP handshake must reject unexpected A_WRTE");
+        let _ = tcp_c2s.recv();
+        assert!(
+            matches!(err, DirectAdbError::Protocol(_)) && err.to_string().contains("0x45545257"),
+            "expected unexpected A_WRTE protocol error on TCP, got: {err}"
+        );
+
+        // 2. TCP transport with require_tls still refuses plaintext CNXN downgrade and A_WRTE.
+        let (tls_transport, tls_s2c, tls_c2s) =
+            mock_transport_pair_with_kind(DirectAdbTransportKind::Tcp);
+        tls_s2c
+            .send(AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=Downgrade",
+            ))
+            .expect("queue plaintext CNXN");
+        let err = DirectAdbSession::handshake_with_policy(
+            Box::new(tls_transport),
+            "127.0.0.1:37123".to_string(),
+            &key,
+            HandshakePolicy {
+                require_tls: true,
+                tls_cert_policy: TlsServerCertPolicy::PairedEphemeral,
+            },
+        )
+        .expect_err("require_tls must refuse plaintext CNXN");
+        let _ = tls_c2s.recv();
+        assert!(
+            matches!(err, DirectAdbError::Tls(_)) && err.to_string().contains("refusing downgrade"),
+            "expected TLS downgrade refusal, got: {err}"
+        );
+
+        // 3. Even if a USB transport is given require_tls=true, stale WRTE drain stays disabled.
+        let (usb_tls_transport, usb_tls_s2c, usb_tls_c2s) =
+            mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        usb_tls_s2c
+            .send(AdbPacket::wrte(10, 1, b"unexpected".to_vec()))
+            .expect("queue WRTE");
+        let err = DirectAdbSession::handshake_with_policy(
+            Box::new(usb_tls_transport),
+            "USB_TLS_POLICY".to_string(),
+            &key,
+            HandshakePolicy {
+                require_tls: true,
+                tls_cert_policy: TlsServerCertPolicy::PairedEphemeral,
+            },
+        )
+        .expect_err("require_tls policy must not enable USB stale WRTE drain");
+        let _ = usb_tls_c2s.recv();
+        assert!(
+            matches!(err, DirectAdbError::Protocol(_)) && err.to_string().contains("0x45545257"),
+            "expected unexpected A_WRTE protocol error when require_tls=true, got: {err}"
+        );
+    }
+
+    #[test]
+    fn usb_passive_readiness_probe_drains_stale_frames_and_auth_without_pubkey() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        // 1. Authorized USB device with stale WRTE/OKAY/CLSE + stale AUTH(TOKEN) recovers cleanly.
+        let expected_key = key.clone();
+        let (mut transport, s2c, c2s) = mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        s2c.send(AdbPacket::wrte(7, 1, b"stale".to_vec()))
+            .expect("stale WRTE");
+        s2c.send(AdbPacket::okay(7, 1)).expect("stale OKAY");
+        s2c.send(AdbPacket::clse(7, 1)).expect("stale CLSE");
+        s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0xA1; 20]))
+            .expect("stale token");
+        let srv = thread::spawn(move || {
+            let cnxn = c2s.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            let tok1 = vec![0xB2; 20];
+            let tok2 = vec![0xC3; 20];
+            s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, tok1.clone()))
+                .expect("tok1");
+            let sig1 = c2s.recv().expect("sig1");
+            assert_eq!(sig1.arg0, ADB_AUTH_SIGNATURE);
+            assert!(expected_key.verify_auth_token(&tok1, &sig1.data).is_err());
+
+            s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, tok2.clone()))
+                .expect("tok2");
+            let sig2 = c2s.recv().expect("sig2");
+            assert_eq!(sig2.arg0, ADB_AUTH_SIGNATURE);
+            expected_key
+                .verify_auth_token(&tok2, &sig2.data)
+                .expect("sig2 matches latest token");
+            s2c.send(AdbPacket::cnxn(
+                A_VERSION,
+                4096,
+                "device::ro.product.model=vivo_1935",
+            ))
+            .expect("CNXN");
+        });
+        let readiness = probe_readiness_over_transport(&mut transport, Some(&key))
+            .expect("USB probe should drain stale frames and succeed");
+        srv.join().expect("srv");
+        assert_eq!(readiness.state, AdbDeviceState::Device);
+        assert_eq!(
+            readiness.banner.as_ref().and_then(|b| b.model.as_deref()),
+            Some("vivo_1935")
+        );
+
+        // 2. Unauthorized USB device still never receives AUTH(RSAPUBLICKEY).
+        let (mut unauth_transport, u_s2c, u_c2s) =
+            mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+        let u_srv = thread::spawn(move || {
+            let cnxn = u_c2s.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            u_s2c
+                .send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x11; 20]))
+                .expect("tok1");
+            let sig1 = u_c2s.recv().expect("sig1");
+            assert_eq!(sig1.arg0, ADB_AUTH_SIGNATURE);
+            u_s2c
+                .send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x22; 20]))
+                .expect("tok2");
+            let sig2 = u_c2s.recv().expect("sig2");
+            assert_eq!(sig2.arg0, ADB_AUTH_SIGNATURE);
+            u_s2c
+                .send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x33; 20]))
+                .expect("tok3");
+            assert!(
+                u_c2s.recv_timeout(Duration::from_millis(200)).is_err(),
+                "passive USB readiness probe must never send AUTH(RSAPUBLICKEY)"
+            );
+        });
+        let unauth = probe_readiness_over_transport(&mut unauth_transport, Some(&key))
+            .expect("unauthorized USB probe");
+        drop(unauth_transport);
+        u_srv.join().expect("u_srv");
+        assert_eq!(unauth.state, AdbDeviceState::Unauthorized);
+    }
+
+    #[test]
+    fn open_stream_and_read_chunk_drain_stale_other_stream_wrte_with_clse() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+        let (transport, s2c, c2s) = mock_transport_pair_with_kind(DirectAdbTransportKind::Usb);
+
+        let server = thread::spawn(move || {
+            let cnxn = c2s.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c.send(AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=vivo_1935",
+            ))
+            .expect("CNXN reply");
+
+            let open = c2s.recv().expect("OPEN");
+            assert_eq!(open.command, A_OPEN);
+            let local_id = open.arg0;
+
+            // Stale WRTE for a different local stream arrives before OKAY.
+            s2c.send(AdbPacket::wrte(99, local_id + 50, b"stale-open".to_vec()))
+                .expect("stale WRTE during open");
+            s2c.send(AdbPacket::okay(42, local_id)).expect("OKAY");
+
+            let clse1 = c2s.recv().expect("CLSE for stale open WRTE");
+            assert_eq!(clse1.command, A_CLSE);
+            assert_eq!(clse1.arg0, 0);
+            assert_eq!(clse1.arg1, 99);
+
+            // Stale WRTE for a different local stream arrives before active stream data.
+            s2c.send(AdbPacket::wrte(100, local_id + 50, b"stale-read".to_vec()))
+                .expect("stale WRTE during read");
+            s2c.send(AdbPacket::wrte(42, local_id, b"ok\n".to_vec()))
+                .expect("real WRTE");
+
+            let clse2 = c2s.recv().expect("CLSE for stale read WRTE");
+            assert_eq!(clse2.command, A_CLSE);
+            assert_eq!(clse2.arg0, 0);
+            assert_eq!(clse2.arg1, 100);
+
+            let okay = c2s.recv().expect("OKAY for real WRTE");
+            assert_eq!(okay.command, A_OKAY);
+            s2c.send(AdbPacket::clse(42, local_id)).expect("CLSE");
+            let _ = c2s.recv();
+        });
+
+        let mut session =
+            DirectAdbSession::handshake(Box::new(transport), "USB_STREAM".to_string(), &key)
+                .expect("handshake");
+        let output = session
+            .shell("echo ok")
+            .expect("shell should drain stale other-stream WRTE");
+        server.join().expect("server");
+        assert_eq!(output, "ok\n");
     }
 }
