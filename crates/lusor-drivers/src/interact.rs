@@ -298,6 +298,23 @@ fn is_non_interactive_layout_container(el: &InteractElement) -> bool {
         .any(|suffix| ends_with_ascii_ignore_case(simple, suffix))
 }
 
+/// Whether `class` is a standard plain Android `TextView` label class.
+///
+/// Non-interactive `TextView` siblings frequently span wide row bounds and overlap
+/// adjacent row titles or counters without blocking taps or covering them visually.
+fn is_plain_android_text_view_class(class: &str) -> bool {
+    const PLAIN_TEXT_VIEW_CLASSES: &[&str] = &[
+        "android.widget.TextView",
+        "androidx.appcompat.widget.AppCompatTextView",
+        "android.support.v7.widget.AppCompatTextView",
+        "com.google.android.material.textview.MaterialTextView",
+    ];
+    let trimmed = class.trim();
+    PLAIN_TEXT_VIEW_CLASSES
+        .iter()
+        .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+}
+
 /// Whether a non-interactive Android element carries enough identity to count as an occluder.
 ///
 /// A resource id alone does not count on a plain `android.view.View`. Apps use those for scrims,
@@ -541,6 +558,7 @@ fn build_occluder_meta(
             let can_occlude = !system_bar
                 && (interactive
                     || (!is_non_interactive_layout_container(el)
+                        && !is_plain_android_text_view_class(&el.class)
                         && has_non_empty_occluder_label(el)));
             Some(OccluderMeta {
                 rect,
@@ -583,10 +601,11 @@ fn occluder_rank(
 /// `elements[idx]`'s center while excluding contained descendants, co-located identical-bounds
 /// layers (1 px tolerance), full-screen backdrop scrims, transparent system bar chrome, unlabeled
 /// non-interactive wrappers, plain Android views with only a resource id, non-interactive Android
-/// layout containers, and transparent pass-through iOS containers. On iOS, clear opaque bars and
-/// overlays (`Toolbar`, `NavigationBar`, `TabBar`, `Alert`, `Sheet`) and interactive controls count
-/// as occluders. When multiple overlays cover the center, prefers the smallest-area interactive
-/// match (breaking ties toward the later paint-order index).
+/// layout containers, non-interactive plain Android `TextView` labels, and transparent
+/// pass-through iOS containers. On iOS, clear opaque bars and overlays (`Toolbar`,
+/// `NavigationBar`, `TabBar`, `Alert`, `Sheet`) and interactive controls count as occluders.
+/// When multiple overlays cover the center, prefers the smallest-area interactive match
+/// (breaking ties toward the later paint-order index).
 #[must_use]
 pub fn occluded_by_later_element(
     elements: &[InteractElement],
@@ -4711,6 +4730,232 @@ mod tests {
         let custom = sample_el("", None, id, "com.example.CoverView", frame);
         for cover in [clickable, described, image, custom] {
             let elements = vec![button.clone(), cover];
+            assert_eq!(compute_occluders(&elements, screen), vec![Some(1), None]);
+            assert_eq!(occluded_by_later_element(&elements, screen, 0), Some(1));
+        }
+    }
+
+    #[test]
+    fn occluded_by_later_element_skips_non_interactive_android_textview_row_values() {
+        let screen = Some((1080.0, 2400.0));
+
+        let mut storage_row = sample_el(
+            "",
+            None,
+            None,
+            "android.widget.FrameLayout",
+            [0, 320, 1080, 144],
+        );
+        storage_row.clickable = true;
+        let storage_title = sample_el(
+            "Storage Usage",
+            None,
+            None,
+            "android.widget.TextView",
+            [60, 340, 900, 104],
+        );
+        let storage_value = sample_el(
+            "10.4 MB",
+            None,
+            None,
+            "android.widget.TextView",
+            [40, 336, 980, 112],
+        );
+
+        let mut data_row = sample_el(
+            "",
+            None,
+            None,
+            "android.widget.FrameLayout",
+            [0, 464, 1080, 144],
+        );
+        data_row.clickable = true;
+        let data_title = sample_el(
+            "Data Usage",
+            None,
+            None,
+            "android.widget.TextView",
+            [60, 484, 900, 104],
+        );
+        let data_value = sample_el(
+            "14.6 MB",
+            None,
+            None,
+            "android.widget.TextView",
+            [40, 480, 980, 112],
+        );
+
+        let elements = vec![
+            storage_row,
+            storage_title.clone(),
+            storage_value,
+            data_row,
+            data_title,
+            data_value,
+        ];
+        assert_eq!(compute_occluders(&elements, screen), vec![None; 6]);
+        for idx in 0..elements.len() {
+            assert_eq!(occluded_by_later_element(&elements, screen, idx), None);
+        }
+
+        for cls in [
+            "android.widget.TextView",
+            "androidx.appcompat.widget.AppCompatTextView",
+            "android.support.v7.widget.AppCompatTextView",
+            "com.google.android.material.textview.MaterialTextView",
+        ] {
+            let label = sample_el(
+                "10.4 MB",
+                Some("Size"),
+                Some("com.example:id/val"),
+                cls,
+                [40, 336, 980, 112],
+            );
+            let pair = vec![storage_title.clone(), label];
+            assert_eq!(
+                compute_occluders(&pair, screen),
+                vec![None, None],
+                "non-interactive {cls} must not occlude"
+            );
+            assert_eq!(occluded_by_later_element(&pair, screen, 0), None);
+        }
+    }
+
+    #[test]
+    fn occluded_by_later_element_skips_non_interactive_search_bar_textviews_but_keeps_clickable() {
+        let screen = Some((1080.0, 2400.0));
+
+        let counter = sample_el(
+            "1 of 42",
+            None,
+            None,
+            "android.widget.TextView",
+            [48, 2120, 420, 120],
+        );
+        let results = sample_el(
+            "42 results",
+            None,
+            None,
+            "android.widget.TextView",
+            [48, 2110, 420, 120],
+        );
+        let show_as_list = sample_el(
+            "Show as List",
+            None,
+            None,
+            "android.widget.TextView",
+            [0, 2090, 720, 160],
+        );
+        let show_as_chat = sample_el(
+            "Show as Chat",
+            None,
+            None,
+            "android.widget.TextView",
+            [0, 2088, 740, 164],
+        );
+
+        let search_bar = vec![counter.clone(), results, show_as_list, show_as_chat];
+        assert_eq!(compute_occluders(&search_bar, screen), vec![None; 4]);
+        for idx in 0..search_bar.len() {
+            assert_eq!(occluded_by_later_element(&search_bar, screen, idx), None);
+        }
+
+        for cls in [
+            "android.widget.TextView",
+            "androidx.appcompat.widget.AppCompatTextView",
+            "android.support.v7.widget.AppCompatTextView",
+            "com.google.android.material.textview.MaterialTextView",
+        ] {
+            let mut clickable_tv = sample_el("Show as List", None, None, cls, [0, 2090, 720, 160]);
+            clickable_tv.clickable = true;
+            let elements = vec![counter.clone(), clickable_tv];
+            assert_eq!(
+                compute_occluders(&elements, screen),
+                vec![Some(1), None],
+                "clickable {cls} must still occlude"
+            );
+            assert_eq!(occluded_by_later_element(&elements, screen, 0), Some(1));
+        }
+    }
+
+    #[test]
+    fn occluded_by_later_element_keeps_interactive_image_custom_and_sheet_occluders_over_textview()
+    {
+        let screen = Some((1080.0, 2400.0));
+        let counter = sample_el(
+            "1 of 42",
+            None,
+            None,
+            "android.widget.TextView",
+            [48, 2120, 420, 120],
+        );
+
+        let mut selected_tv = sample_el(
+            "Show as List",
+            None,
+            None,
+            "android.widget.TextView",
+            [0, 2090, 720, 160],
+        );
+        selected_tv.selected = Some(true);
+
+        let mut focused_tv = sample_el(
+            "Show as List",
+            None,
+            None,
+            "android.widget.TextView",
+            [0, 2090, 720, 160],
+        );
+        focused_tv.focused = Some(true);
+
+        let checked_tv = sample_el(
+            "Checked option",
+            None,
+            None,
+            "android.widget.CheckedTextView",
+            [0, 2090, 720, 160],
+        );
+        let mut button = sample_el(
+            "Apply",
+            None,
+            None,
+            "android.widget.Button",
+            [0, 2090, 720, 160],
+        );
+        button.clickable = true;
+        let image = sample_el(
+            "",
+            Some("Preview cover"),
+            Some("com.example:id/cover"),
+            "android.widget.ImageView",
+            [0, 2090, 720, 160],
+        );
+        let custom = sample_el(
+            "Banner",
+            None,
+            Some("com.example:id/banner"),
+            "com.example.OverlayBannerView",
+            [0, 2090, 720, 160],
+        );
+        let mut sheet = sample_el(
+            "",
+            Some("Bottom sheet"),
+            Some("com.example:id/sheet"),
+            "android.widget.FrameLayout",
+            [0, 1600, 1080, 800],
+        );
+        sheet.clickable = true;
+
+        for cover in [
+            selected_tv,
+            focused_tv,
+            checked_tv,
+            button,
+            image,
+            custom,
+            sheet,
+        ] {
+            let elements = vec![counter.clone(), cover];
             assert_eq!(compute_occluders(&elements, screen), vec![Some(1), None]);
             assert_eq!(occluded_by_later_element(&elements, screen, 0), Some(1));
         }
