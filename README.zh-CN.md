@@ -47,11 +47,11 @@ phone snapshot
 
 **高频调用建议。** 每次执行 `npx phone-cli` 都要多花约 3.5 秒做包解析，容易错过 2 到 3 秒内自动隐藏的视频播放控件这类浮层。建议用 `npm install -g phone-cli` 全局安装（二进制启动约 12 ms），再配合 `phone daemon start` 和 `--daemon`（或 `PHONE_CLI_DAEMON=1`）让设备会话保持热态，快照约 500 ms。
 
-预编译的 npm 与 GitHub Release 二进制包覆盖 macOS（`arm64`、`x64`）和 Linux（`x64`）。Windows 与 Linux（`arm64`）需要用 Rust 从源码编译（`git clone https://github.com/lusor-ai/phone-cli && cd phone-cli/crates && cargo build --release -p phone-cli`）。
+预编译的 npm 与 GitHub Release 二进制包覆盖 macOS（`arm64`、`x64`）、Linux（`x64`）和 Windows（`x64`）。Linux（`arm64`）需要用 Rust 从源码编译（`git clone https://github.com/lusor-ai/phone-cli && cd phone-cli/crates && cargo build --release -p phone-cli`）。
 
-## v0.7.8 包含的特性
+## v0.7.9 包含的特性
 
-[github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) 上的 `phone-cli` `v0.7.8` 包含全部 28 个扁平 CLI 命令、`--format <compact|markdown|json>`（别名 `md`）、全部 4 个内置技能文件，以及全部 16 个 MCP 工具名（通过 stdio 或本地回环 Streamable HTTP 提供）：
+[github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) 上的 `phone-cli` `v0.7.9` 包含全部 28 个扁平 CLI 命令、`--format <compact|markdown|json>`（别名 `md`）、全部 4 个内置技能文件，以及全部 16 个 MCP 工具名（通过 stdio 或本地回环 Streamable HTTP 提供）：
 
 - **专用的 `phone no-thanks` 命令（`v0.7.1`）。** 可从选定的本地 iPhone 或 Android 设备卸载 Claude（`com.anthropic.claude`）：Android 走系统设置的应用信息页，iOS 走主屏幕长按，支持跨 25 种以上语言的多页查找，并带有严格的身份校验与安全拒止；卸载后会验证是否已移除。传入 `--direct`（`--confirm`）可直接执行系统级卸载。
 

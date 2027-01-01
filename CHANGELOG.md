@@ -2,6 +2,23 @@
 
 Full release notes are on [GitHub Releases](https://github.com/lusor-ai/phone-cli/releases).
 
+## 0.7.9 (2027-01-01)
+
+### Fixed
+
+- **Android system app name resolution in `phone open`.** Resolved common Android system app names (`clock`, `camera`, `phone`, `dialer`, `contacts`, `maps`, `mail`, `email`, `calculator`, `files`) through Android intents across `adb` and Direct ADB ([#160](https://github.com/lusor-ai/phone-cli/pull/160) by [@SumantxD](https://github.com/SumantxD), fixes [#158](https://github.com/lusor-ai/phone-cli/issues/158)).
+- **Android asleep-screen diagnostics (`screen_off`).** Probed device screen state only after Android UI reads fail and returned a structured `screen_off` error with a `phone press wakeup` hint, with zero extra calls when the screen is awake ([#161](https://github.com/lusor-ai/phone-cli/pull/161) by [@SumantxD](https://github.com/SumantxD), fixes [#159](https://github.com/lusor-ai/phone-cli/issues/159)).
+- **Android popup menu visibility in `phone snapshot -i`.** Kept labeled, enabled `ListView` popup menu items visible in interactive snapshots ([#157](https://github.com/lusor-ai/phone-cli/pull/157) by [@xmayukx](https://github.com/xmayukx), fixes [#156](https://github.com/lusor-ai/phone-cli/issues/156)).
+- **Android default `phone scroll` container clamping.** Started default scroll gestures inside cached scrollable list containers without extra screen reads, while ignoring generic full-screen wrappers ([#150](https://github.com/lusor-ai/phone-cli/pull/150) by [@onoja123](https://github.com/onoja123), fixes [#145](https://github.com/lusor-ai/phone-cli/issues/145), Reported by [@dilberx](https://github.com/dilberx)).
+- **Direct ADB transient null-root dump retry.** Retried Direct ADB `uiautomator dump` up to 2 times when Android reports a transient null root node ([#151](https://github.com/lusor-ai/phone-cli/pull/151) by [@onoja123](https://github.com/onoja123), refs [#143](https://github.com/lusor-ai/phone-cli/issues/143), Reported by [@Paduchuru-pranathi](https://github.com/Paduchuru-pranathi)).
+- **Search-box versus result-row disambiguation.** Preferred the search input or result row based on action intent when both share the same query text ([#146](https://github.com/lusor-ai/phone-cli/pull/146) by [@dipit-sharma](https://github.com/dipit-sharma), fixes [#87](https://github.com/lusor-ai/phone-cli/issues/87), Reported by [@shashvat-singham](https://github.com/shashvat-singham)).
+- **Clear-only `phone type --clear`.** Allowed clearing a text field without typing replacement text via `phone type --clear` or `phone type "" --clear` ([#142](https://github.com/lusor-ai/phone-cli/pull/142) by [@onoja123](https://github.com/onoja123), refs [#118](https://github.com/lusor-ai/phone-cli/issues/118), Reported by [@sandeep97reddy](https://github.com/sandeep97reddy)).
+- **Ambiguous selector row-context hints.** Included neighboring row labels in `ambiguous_match` errors so agents can pick the right `--index` ([#127](https://github.com/lusor-ai/phone-cli/pull/127) by [@Lokkuchakreshkumar](https://github.com/Lokkuchakreshkumar)).
+- **Dash-led `phone type` separator hint.** Added a `--` usage hint when `phone type` fails on text starting with `-` ([#138](https://github.com/lusor-ai/phone-cli/pull/138) by [@pushkar14-mst](https://github.com/pushkar14-mst)).
+- **Empty `ComposeView` pass-through handling.** Treated empty ComposeView modal hosts as pass-through containers so visible rows behind them are not marked occluded ([#132](https://github.com/lusor-ai/phone-cli/pull/132) by [@TusharSoni014](https://github.com/TusharSoni014), fixes [#131](https://github.com/lusor-ai/phone-cli/issues/131)).
+- **Off-screen frame midpoint validation.** Rejected off-screen element midpoints (`cx >= width || cy >= height`) before dispatching taps ([#89](https://github.com/lusor-ai/phone-cli/pull/89) by [@am-selenephose](https://github.com/am-selenephose)).
+- **Test stability and Chinese README parity.** Serialized `PATH` environment mutation in WDA timeout tests and updated `README.zh-CN.md` to list prebuilt Windows `x64` binaries.
+
 ## 0.7.8 (2027-01-01)
 
 ### Fixed
