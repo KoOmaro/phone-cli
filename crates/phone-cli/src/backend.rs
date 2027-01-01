@@ -646,25 +646,46 @@ fn swipe_safe_inclusive_rect(screen: ScreenSize) -> Option<InclusiveRect> {
     Some((min_x, min_y, max_x, max_y))
 }
 
+fn is_known_scroll_container_class(class: &str) -> bool {
+    let trimmed = class.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("scrollview")
+        || lower.contains("recyclerview")
+        || lower.contains("listview")
+        || lower.contains("gridview")
+        || lower.contains("viewpager")
+        || lower.contains("webview")
+        || lower.contains("collectionview")
+        || lower.contains("scrollarea")
+        || lower.contains("tableview")
+    {
+        return true;
+    }
+    let simple = lower.rsplit(['.', '$']).next().unwrap_or(&lower);
+    matches!(simple, "table" | "xcuielementtypetable")
+}
+
 fn element_is_scroll_container(
     el: &InteractElement,
     idx: usize,
-    screen: &SnapshotScreen,
     chrome_flags: Option<&[(bool, bool)]>,
 ) -> bool {
     let flagged = chrome_flags
         .and_then(|flags| flags.get(idx).copied())
         .is_some_and(|(scrollable, _)| scrollable);
-    flagged || crate::map::is_scroll_or_page_container(el, screen)
+    flagged || is_known_scroll_container_class(&el.class)
 }
 
-/// Largest visible scrollable whose on-screen bounds overlap the screen center band.
+/// Largest visible explicit scrollable whose on-screen bounds overlap the screen center band.
 fn best_cached_scroll_container(screen: &SnapshotScreen, size: ScreenSize) -> Option<Frame> {
     let chrome_flags = crate::map::parse_formatted_chrome_flags(screen);
     let center_band = screen_center_band(size)?;
     let mut best: Option<(i64, Frame)> = None;
     for (idx, el) in screen.elements.iter().enumerate() {
-        if !element_is_scroll_container(el, idx, screen, chrome_flags.as_deref()) {
+        if !element_is_scroll_container(el, idx, chrome_flags.as_deref()) {
             continue;
         }
         let Some(visible) = visible_frame_on_screen(el.frame, size) else {
@@ -6360,6 +6381,11 @@ pub fn execute_engine_scroll_with_humanize<B: InteractBackend>(
                     "the on-screen keyboard leaves no room to scroll; close it with `phone press back` and try again",
                 )
             })?;
+        scroll_container = scroll_container.filter(|&container| {
+            frame_inclusive_rect(container).is_some_and(|rect| {
+                point_in_inclusive(start, rect) && point_in_inclusive(end, rect)
+            })
+        });
     }
     let (actual_start, actual_end, swipe_meta) = if humanize {
         let outcome = engine

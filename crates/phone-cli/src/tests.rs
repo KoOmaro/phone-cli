@@ -1181,6 +1181,114 @@ fn horizontal_scroll_clamps_into_a_cached_side_list() {
 }
 
 #[test]
+fn scroll_up_ignores_unlabeled_fullscreen_wrapper_over_cached_list() {
+    let snapshot = SnapshotScreen {
+        seq: 1,
+        size: Some(ScreenSize::new(1080, 2400)),
+        app: Some("com.expedia.bookings".to_string()),
+        elements: vec![
+            mock_scroll_element([0, 0, 1080, 2400], "android.widget.FrameLayout", None),
+            mock_scroll_element([0, 0, 1080, 2400], "android.view.View", None),
+            mock_scroll_element(
+                [0, 0, 1080, 672],
+                "android.widget.FrameLayout",
+                Some("Hotels"),
+            ),
+            mock_scroll_element(
+                [0, 672, 1080, 1665],
+                "androidx.recyclerview.widget.RecyclerView",
+                None,
+            ),
+        ],
+        formatted: Some(
+            "<FrameLayout />\n<View />\n<FrameLayout text=\"Hotels\" />\n<RecyclerView scrollable=true />"
+                .to_string(),
+        ),
+    };
+    let mut engine = engine_with_cached_snapshot(snapshot);
+    let out = execute_engine_scroll(&mut engine, Direction::Up, 0.6).expect("scroll");
+    assert_eq!(engine.backend().reads, 0);
+    let (start, end, _) = engine.backend().swipes[0];
+    assert_eq!(start, Point { x: 540, y: 672 });
+    assert_eq!(end, Point { x: 540, y: 1920 });
+    assert_eq!(out.json["start"]["y"], json!(672));
+    assert_eq!(out.json["scroll_container"], json!([0, 672, 1080, 1665]));
+}
+
+#[test]
+fn scroll_ignores_table_layout_and_matches_explicit_scrollable_or_ios_table() {
+    let android_snapshot = SnapshotScreen {
+        seq: 1,
+        size: Some(ScreenSize::new(1080, 2400)),
+        app: Some("com.example.compose".to_string()),
+        elements: vec![
+            mock_scroll_element([0, 0, 1080, 2400], "android.widget.TableLayout", None),
+            mock_scroll_element([0, 672, 1080, 1665], "android.view.View", None),
+        ],
+        formatted: Some("<TableLayout />\n<View scrollable=true />".to_string()),
+    };
+    let mut android_engine = engine_with_cached_snapshot(android_snapshot);
+    let android_out =
+        execute_engine_scroll(&mut android_engine, Direction::Up, 0.6).expect("android scroll");
+    let (start, _, _) = android_engine.backend().swipes[0];
+    assert_eq!(start, Point { x: 540, y: 672 });
+    assert_eq!(
+        android_out.json["scroll_container"],
+        json!([0, 672, 1080, 1665])
+    );
+
+    let ios_snapshot = SnapshotScreen {
+        seq: 1,
+        size: Some(ScreenSize::new(390, 844)),
+        app: Some("com.apple.Preferences".to_string()),
+        elements: vec![
+            mock_scroll_element([0, 0, 390, 844], "XCUIElementTypeOther", None),
+            mock_scroll_element([0, 260, 390, 584], "XCUIElementTypeTable", None),
+        ],
+        formatted: None,
+    };
+    let mut ios_engine = InteractEngine::new(MockBackend {
+        platform: Some(Platform::Ios),
+        device_size: Some(ScreenSize::new(390, 844)),
+        ..MockBackend::sample_android()
+    });
+    ios_engine.restore_persisted(ios_snapshot.seq, Some(ios_snapshot));
+    let ios_out = execute_engine_scroll(&mut ios_engine, Direction::Up, 0.6).expect("ios scroll");
+    let (ios_start, _, _) = ios_engine.backend().swipes[0];
+    assert_eq!(ios_start.y, 260);
+    assert_eq!(ios_out.json["scroll_container"], json!([0, 260, 390, 584]));
+}
+
+#[test]
+fn scroll_omits_container_when_keyboard_trim_exits_it() {
+    let mut engine = InteractEngine::new(MockBackend {
+        device_size: Some(ScreenSize::new(1080, 2400)),
+        keyboard: Some([0, 730, 1080, 1670]),
+        ..MockBackend::sample_android()
+    });
+    let snapshot = header_over_list_snapshot();
+    engine.restore_persisted(snapshot.seq, Some(snapshot));
+    let out = execute_engine_scroll(&mut engine, Direction::Up, 0.6).expect("scroll");
+    assert_eq!(engine.backend().reads, 0);
+    let (start, end, _) = engine.backend().swipes[0];
+    assert_eq!(start, Point { x: 540, y: 634 });
+    assert_eq!(end, Point { x: 540, y: 714 });
+    assert!(
+        start.y < 672,
+        "keyboard trim moved start above the list container"
+    );
+    assert!(
+        start.y < 730 && end.y < 730,
+        "swipe still stays above the keyboard"
+    );
+    assert!(end.y > start.y, "scroll up still swipes downward");
+    assert!(
+        out.json.get("scroll_container").is_none(),
+        "must omit scroll_container once keyboard trim exits it"
+    );
+}
+
+#[test]
 fn scroll_reports_an_error_when_the_keyboard_leaves_no_room() {
     let (out, swipes) = scroll_with_keyboard(Some([0, 380, 1080, 2020]), Direction::Down, 0.6);
     let err = out.expect_err("nothing above the keyboard to swipe on");
