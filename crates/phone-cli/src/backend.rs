@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lusor_drivers::adb::{
     android_keycode_for_name, android_keycode_for_press_key, android_media_session_dispatch_cmd,
     android_permission_prompt_type_error, classify_apple_device, find_adb_executable,
-    validate_android_text, validate_open_url, validate_text, AdbClient, AdbConnection, AdbDevice,
-    AdbDeviceState, AdbError, DeviceOs as DriverDeviceOs, FormFactor,
+    resolve_adb_program, validate_android_text, validate_open_url, validate_text, AdbClient,
+    AdbConnection, AdbDevice, AdbDeviceState, AdbError, DeviceOs as DriverDeviceOs, FormFactor,
 };
 use lusor_drivers::humanize::{
     plan_host_swipe_catch, plan_humanized_swipe, plan_humanized_tap, plan_humanized_type,
@@ -6714,7 +6714,7 @@ fn write_png_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 }
 
 fn adb_screencap(serial: &str) -> Result<Vec<u8>, CliError> {
-    let out = Command::new("adb")
+    let out = Command::new(resolve_adb_program())
         .args(["-s", serial, "exec-out", "screencap", "-p"])
         .output()
         .map_err(|err| {
@@ -6774,7 +6774,7 @@ pub(crate) fn adb_open_url_args(serial: Option<&str>, url: &str) -> Result<Vec<S
 
 fn adb_open_url(serial: Option<&str>, url: &str) -> Result<(), String> {
     let args = adb_open_url_args(serial, url)?;
-    let out = Command::new("adb")
+    let out = Command::new(resolve_adb_program())
         .args(&args)
         .output()
         .map_err(|err| format!("failed to run adb am start: {err}"))?;

@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 
 use lusor_drivers::adb::{
-    adb_recovery_steps, classify_apple_device, find_adb_executable, AdbClient, AdbError, DeviceOs,
-    FormFactor,
+    adb_recovery_steps, classify_apple_device, resolve_adb_executable, AdbClient, AdbError,
+    DeviceOs, FormFactor, ResolvedAdb,
 };
 use lusor_drivers::wda::WdaStatus;
 use lusor_ios_native::same_udid;
@@ -346,20 +346,36 @@ fn run_macos_checks() -> (bool, Vec<DoctorCheck>, serde_json::Value) {
 fn run_android_checks(global: &GlobalOptions) -> (bool, Vec<DoctorCheck>, serde_json::Value) {
     let mut checks = Vec::new();
     let prefer_direct = global.direct_adb || direct_adb_env_enabled();
-    let adb_on_path = find_adb_executable().is_some();
+    let resolved_adb = resolve_adb_executable();
+    let adb_available = resolved_adb.is_some();
+    let adb_on_path = resolved_adb.as_ref().is_some_and(|adb| adb.on_path);
     let direct_report = probe_direct_adb_doctor();
-    let direct_active = prefer_direct || !adb_on_path;
+    let direct_active = prefer_direct || !adb_available;
 
     let direct_meta = build_direct_adb_meta(direct_active, adb_on_path, &direct_report);
 
     if direct_active {
-        let (ready, direct_checks) = build_direct_adb_active_checks(adb_on_path, &direct_report);
-        checks.extend(direct_checks);
+        let (ready, mut direct_checks) =
+            build_direct_adb_active_checks(adb_available, &direct_report);
+        if let Some(adb_check) = resolved_adb.as_ref().and_then(build_adb_outside_path_check) {
+            checks.push(adb_check);
+        }
+        checks.append(&mut direct_checks);
         return (ready, checks, direct_meta);
     }
 
-    let (ready, mut adb_checks) = match AdbClient::global().list_devices_detailed() {
+    let adb_client = match resolved_adb.as_ref() {
+        Some(resolved) if !resolved.on_path => {
+            AdbClient::global().with_adb_path(resolved.path.to_string_lossy().into_owned())
+        }
+        _ => AdbClient::global(),
+    };
+    let (ready, mut adb_checks) = match adb_client.list_devices_detailed() {
         Ok(devices) => {
+            let mut result_checks = Vec::new();
+            if let Some(adb_check) = resolved_adb.as_ref().and_then(build_adb_outside_path_check) {
+                result_checks.push(adb_check);
+            }
             let ready: Vec<_> = devices.iter().filter(|d| d.state.is_authorized()).collect();
             let ready_count = ready.len();
             if ready_count > 0 {
@@ -394,15 +410,13 @@ fn run_android_checks(global: &GlobalOptions) -> (bool, Vec<DoctorCheck>, serde_
                         suffix
                     )
                 };
-                (
-                    true,
-                    vec![DoctorCheck {
-                        id: "android.devices".to_string(),
-                        status: CheckStatus::Ok,
-                        detail,
-                        fix: None,
-                    }],
-                )
+                result_checks.push(DoctorCheck {
+                    id: "android.devices".to_string(),
+                    status: CheckStatus::Ok,
+                    detail,
+                    fix: None,
+                });
+                (true, result_checks)
             } else {
                 let steps = adb_recovery_steps(&devices);
                 let fix = if steps.is_empty() {
@@ -410,22 +424,20 @@ fn run_android_checks(global: &GlobalOptions) -> (bool, Vec<DoctorCheck>, serde_
                 } else {
                     steps.join(" ")
                 };
-                (
-                    false,
-                    vec![DoctorCheck {
-                        id: "android.devices".to_string(),
-                        status: CheckStatus::Warn,
-                        detail: if devices.is_empty() {
-                            "adb is installed, but no Android devices are connected".to_string()
-                        } else {
-                            format!(
-                                "{} Android device(s) detected, none authorized yet",
-                                devices.len()
-                            )
-                        },
-                        fix: Some(fix),
-                    }],
-                )
+                result_checks.push(DoctorCheck {
+                    id: "android.devices".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: if devices.is_empty() {
+                        "adb is installed, but no Android devices are connected".to_string()
+                    } else {
+                        format!(
+                            "{} Android device(s) detected, none authorized yet",
+                            devices.len()
+                        )
+                    },
+                    fix: Some(fix),
+                });
+                (false, result_checks)
             }
         }
         Err(AdbError::NotFound) => (
@@ -1126,6 +1138,28 @@ fn run_cloud_checks() -> Result<(bool, Vec<DoctorCheck>), CliError> {
     }
 }
 
+fn build_adb_outside_path_check(resolved: &ResolvedAdb) -> Option<DoctorCheck> {
+    if resolved.on_path {
+        return None;
+    }
+    let fix = resolved
+        .path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| {
+            format!(
+                "Optional: add {} to your PATH so `adb` works directly in your shell.",
+                dir.display()
+            )
+        });
+    Some(DoctorCheck {
+        id: "android.adb".to_string(),
+        status: CheckStatus::Ok,
+        detail: format!("adb found outside PATH at {}", resolved.path.display()),
+        fix,
+    })
+}
+
 fn build_direct_adb_meta(
     direct_active: bool,
     adb_on_path: bool,
@@ -1496,5 +1530,32 @@ mod tests {
         assert!(active_checks
             .iter()
             .all(|c| c.id != "android.direct_adb_key_permissions"));
+    }
+
+    #[test]
+    fn doctor_reports_adb_found_outside_path_with_resolved_path_and_folder_hint() {
+        let on_path = ResolvedAdb {
+            path: std::path::PathBuf::from("/usr/local/bin/adb"),
+            on_path: true,
+        };
+        assert!(build_adb_outside_path_check(&on_path).is_none());
+
+        let sdk_dir = std::path::PathBuf::from("/Users/alice/Library/Android/sdk/platform-tools");
+        let sdk_adb = sdk_dir.join("adb");
+        let outside_path = ResolvedAdb {
+            path: sdk_adb.clone(),
+            on_path: false,
+        };
+        let check = build_adb_outside_path_check(&outside_path)
+            .expect("outside-PATH adb should emit android.adb check");
+        assert_eq!(check.id, "android.adb");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.detail.contains(&sdk_adb.display().to_string()));
+        let fix = check
+            .fix
+            .as_deref()
+            .expect("PATH folder suggestion present");
+        assert!(fix.contains(&sdk_dir.display().to_string()));
+        assert!(fix.contains("PATH"));
     }
 }
