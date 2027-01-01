@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use crate::app_names::trim_js_whitespace;
 use crate::filter::{is_actionable, is_editable, is_interactive, matches_only};
 use crate::sanitize::sanitize_for_prompt;
 use crate::types::{
@@ -35,12 +36,12 @@ fn short_resource_id(resource_id: &str) -> &str {
 
 fn display_text(node: &StructuredNode) -> String {
     if let Some(text) = node.text.as_deref() {
-        if !text.trim().is_empty() {
+        if !trim_js_whitespace(text).is_empty() {
             return sanitize_for_prompt(text);
         }
     }
     if let Some(desc) = node.content_desc.as_deref() {
-        if !desc.trim().is_empty() {
+        if !trim_js_whitespace(desc).is_empty() {
             return sanitize_for_prompt(desc);
         }
     }

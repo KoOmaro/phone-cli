@@ -475,6 +475,45 @@ fn format_elements_falls_back_to_content_desc_when_text_is_whitespace_only() {
 }
 
 #[test]
+fn format_elements_uses_exact_ecmascript_trim_for_display_text() {
+    let mut bom_text = sample_node("bom_text", "android.widget.Button", 100);
+    bom_text.text = Some("\u{FEFF}".to_owned());
+    bom_text.content_desc = Some("Back".to_owned());
+    bom_text.flags.clickable = true;
+
+    let mut nel_text = sample_node("nel_text", "android.widget.Button", 200);
+    nel_text.text = Some("\u{0085}".to_owned());
+    nel_text.content_desc = Some("Ignored".to_owned());
+    nel_text.flags.clickable = true;
+
+    let mut bom_both = sample_node("bom_both", "android.widget.Button", 300);
+    bom_both.text = Some("\u{FEFF}\u{00A0}\u{2028}".to_owned());
+    bom_both.content_desc = Some("\u{FEFF}".to_owned());
+    bom_both.flags.clickable = true;
+
+    let mut nel_desc = sample_node("nel_desc", "android.widget.Button", 400);
+    nel_desc.text = Some("   ".to_owned());
+    nel_desc.content_desc = Some("\u{0085}".to_owned());
+    nel_desc.flags.clickable = true;
+
+    let result = format_elements(
+        &[bom_text, nel_text, bom_both, nel_desc],
+        &FormatOptions::default(),
+    );
+    assert_eq!(
+        result.elements,
+        [
+            "    [1]<Button /> \"Back\"  [0,100][1080,200]",
+            "    [2]<Button /> \"\u{0085}\"  [0,200][1080,300]",
+            "    [3]<Button />  [0,300][1080,400]",
+            "    [4]<Button /> \"\u{0085}\"  [0,400][1080,500]",
+        ]
+        .join("\n")
+    );
+    assert!(!result.elements.contains("Text escapes:"));
+}
+
+#[test]
 fn format_elements_escapes_double_quotes_in_resource_id() {
     let mut quoted = sample_node("quoted", "android.widget.Button", 200);
     quoted.resource_id = Some(r#"com.app:id/btn"1"#.to_owned());
