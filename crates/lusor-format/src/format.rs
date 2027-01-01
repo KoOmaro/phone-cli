@@ -262,8 +262,15 @@ fn write_indent(buf: &mut String, depth: usize) {
 fn write_id_attr(buf: &mut String, resource_id: Option<&str>) {
     if let Some(res) = resource_id {
         if !res.is_empty() {
+            let sanitized = sanitize_for_prompt(short_resource_id(res));
             buf.push_str(" id=\"");
-            buf.push_str(&sanitize_for_prompt(short_resource_id(res)));
+            let mut rest = sanitized.as_str();
+            while let Some(idx) = rest.find('"') {
+                buf.push_str(&rest[..idx]);
+                buf.push_str("&quot;");
+                rest = &rest[idx + 1..];
+            }
+            buf.push_str(rest);
             buf.push('"');
         }
     }

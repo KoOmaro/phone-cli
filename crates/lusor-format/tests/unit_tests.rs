@@ -473,3 +473,36 @@ fn format_elements_falls_back_to_content_desc_when_text_is_whitespace_only() {
     );
     assert!(!result.elements.contains("Text escapes:"));
 }
+
+#[test]
+fn format_elements_escapes_double_quotes_in_resource_id() {
+    let mut quoted = sample_node("quoted", "android.widget.Button", 200);
+    quoted.resource_id = Some(r#"com.app:id/btn"1"#.to_owned());
+    quoted.text = Some(r#"Say "Hi""#.to_owned());
+    quoted.flags.clickable = true;
+
+    let default_out = format_elements(&[quoted.clone()], &FormatOptions::default());
+    let default_lines: Vec<&str> = default_out
+        .elements
+        .lines()
+        .filter(|line| !line.starts_with("Text escapes:"))
+        .collect();
+    assert_eq!(
+        default_lines,
+        vec![r#"    [1]<Button id="btn&quot;1" /> "Say \"Hi\""  [0,200][1080,300]"#]
+    );
+
+    let full_out = format_elements(
+        &[quoted],
+        &FormatOptions {
+            verbosity: Some(Verbosity::Full),
+            only: None,
+        },
+    );
+    let full_lines: Vec<&str> = full_out
+        .elements
+        .lines()
+        .filter(|line| !line.starts_with("Text escapes:"))
+        .collect();
+    assert!(full_lines[0].contains(r#"id="btn&quot;1""#));
+}
