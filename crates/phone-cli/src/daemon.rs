@@ -4281,6 +4281,16 @@ fn finalize_daemon_client_response(
     command: &CliCommand,
     resp: DaemonResponseWire,
 ) -> Result<CommandOutput, CliError> {
+    if matches!(command, CliCommand::Snapshot { diff: true, .. })
+        && resp.exit_code.unwrap_or(0) == EXIT_OK
+        && resp.json.as_ref().and_then(|v| v.get("diff")).is_none()
+    {
+        return Err(CliError::runtime(
+            "daemon_error",
+            "running phone daemon does not support `snapshot --diff`; run `phone daemon stop` and retry",
+        ));
+    }
+
     match command {
         CliCommand::Screenshot { path, base64 } => {
             let b64 = resp.screenshot_base64.ok_or_else(|| {
@@ -4579,5 +4589,47 @@ mod tests {
         assert_eq!(restored_screen, screen);
         assert!(!restored_screen.elements[0].clickable);
         assert!(restored_screen.elements[1].clickable);
+    }
+
+    #[test]
+    fn daemon_snapshot_diff_rejects_stale_daemon_reply_without_diff() {
+        let diff_cmd = CliCommand::Snapshot {
+            interactive: true,
+            read: crate::cli::SnapshotReadMode::Tree,
+            screenshot: None,
+            som: None,
+            diff: true,
+        };
+        let legacy_resp =
+            DaemonResponseWire::from_output(CommandOutput::ok("seq=1", json!({ "seq": 1 })));
+        let err = finalize_daemon_client_response(&diff_cmd, legacy_resp)
+            .expect_err("missing diff in warm daemon reply must fail loudly");
+        assert_eq!(err.code, "daemon_error");
+        assert!(
+            err.message.contains("phone daemon stop"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let diff_resp = DaemonResponseWire::from_output(CommandOutput::ok(
+            "seq=2\ndiff same",
+            json!({ "seq": 2, "diff": { "baseline": true, "changed": false } }),
+        ));
+        let ok = finalize_daemon_client_response(&diff_cmd, diff_resp)
+            .expect("daemon reply with diff should succeed");
+        assert_eq!(ok.json["diff"]["changed"], json!(false));
+
+        let plain_cmd = CliCommand::Snapshot {
+            interactive: true,
+            read: crate::cli::SnapshotReadMode::Tree,
+            screenshot: None,
+            som: None,
+            diff: false,
+        };
+        let plain_resp =
+            DaemonResponseWire::from_output(CommandOutput::ok("seq=3", json!({ "seq": 3 })));
+        let ok_plain = finalize_daemon_client_response(&plain_cmd, plain_resp)
+            .expect("plain snapshot without diff should still succeed");
+        assert_eq!(ok_plain.json["seq"], json!(3));
     }
 }

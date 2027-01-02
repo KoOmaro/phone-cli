@@ -30,14 +30,14 @@ use curve25519_dalek::scalar::Scalar;
 use lusor_drivers::adb::{
     android_media_session_dispatch_cmd, android_permission_prompt_type_error,
     classify_android_form_factor, clipboard_unsupported_reason, encode_adb_text_args,
-    is_android_permission_prompt, key_chord_unsupported_message, media_session_dispatch_failed,
-    parse_current_display_size, parse_foreground_activity, parse_foreground_package,
-    parse_intent_handler, parse_pm_path_installed, parse_pm_uninstall_succeeded, parse_screen_on,
-    parse_soft_keyboard_frame, parse_text_input_connected, validate_android_text,
-    validate_open_url, validate_package_name, AdbConnection, AdbDevice, AdbDeviceState, DeviceOs,
-    FormFactor, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
-    ANDROID_SCREEN_STATE_COMMAND, ANDROID_SOFT_KEYBOARD_COMMAND, ANDROID_TEXT_INPUT_COMMAND,
-    ASCII_CLIPBOARD_PASTE_MIN_CHARS,
+    is_android_permission_prompt, key_chord_rejected_message, key_chord_unsupported_message,
+    media_session_dispatch_failed, parse_current_display_size, parse_foreground_activity,
+    parse_foreground_package, parse_intent_handler, parse_pm_path_installed,
+    parse_pm_uninstall_succeeded, parse_screen_on, parse_soft_keyboard_frame,
+    parse_text_input_connected, validate_android_text, validate_open_url, validate_package_name,
+    AdbConnection, AdbDevice, AdbDeviceState, DeviceOs, FormFactor, ANDROID_DISPLAY_SIZE_COMMAND,
+    ANDROID_FOREGROUND_COMMAND, ANDROID_SCREEN_STATE_COMMAND, ANDROID_SOFT_KEYBOARD_COMMAND,
+    ANDROID_TEXT_INPUT_COMMAND, ASCII_CLIPBOARD_PASTE_MIN_CHARS,
 };
 use lusor_drivers::interact::{Frame, RawScreen};
 use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
@@ -2512,11 +2512,34 @@ fn usb_device_serial_with_fetch(info: &nusb::DeviceInfo) -> String {
     resolve_candidate_serial(info)
 }
 
-const fn usb_open_error_hint(is_windows: bool) -> &'static str {
-    if is_windows {
-        "on Windows, ensure the ADB interface uses the WinUSB or Google USB Driver and stop any running `adb.exe` server"
-    } else {
-        "on Linux, check udev permissions for /dev/bus/usb"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsbHostOs {
+    Windows,
+    Linux,
+    Other,
+}
+
+impl UsbHostOs {
+    const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+}
+
+const fn usb_open_error_hint(os: UsbHostOs) -> &'static str {
+    match os {
+        UsbHostOs::Windows => {
+            "on Windows, ensure the ADB interface uses the WinUSB or Google USB Driver and stop any running `adb.exe` server"
+        }
+        UsbHostOs::Linux => "on Linux, check udev permissions for /dev/bus/usb",
+        UsbHostOs::Other => {
+            "check USB permissions and stop any running `adb` server holding the device"
+        }
     }
 }
 
@@ -2587,12 +2610,13 @@ where
         if !cand.has_adb_descriptor() {
             continue;
         }
-        let fast_serial =
-            normalize_usb_serial(cand.cached_serial()).unwrap_or_else(|| cand.synthetic_serial());
-        if fast_serial == target {
+        let synthetic = cand.synthetic_serial();
+        let cached = normalize_usb_serial(cand.cached_serial());
+        if cached.as_deref() == Some(target) || synthetic == target {
+            let serial = cached.unwrap_or(synthetic);
             return UsbSelectionOutcome::Matched {
                 candidate: candidates.swap_remove(idx),
-                serial: fast_serial,
+                serial,
                 preopened: None,
             };
         }
@@ -2615,15 +2639,16 @@ where
         if !cand.has_adb_descriptor() {
             continue;
         }
+        let synthetic = cand.synthetic_serial();
         let resolved = resolve_candidate_serial(cand);
-        if resolved == target {
+        if resolved == target || synthetic == target {
             return UsbSelectionOutcome::Matched {
                 candidate: candidates.swap_remove(idx),
                 serial: resolved,
                 preopened: None,
             };
         }
-        if resolved.eq_ignore_ascii_case(target) {
+        if resolved.eq_ignore_ascii_case(target) || synthetic.eq_ignore_ascii_case(target) {
             ci_adb_matches.push((idx, resolved));
         }
     }
@@ -2634,8 +2659,9 @@ where
         if cand.has_adb_descriptor() || cand.is_hub() || !cand.has_empty_interfaces() {
             continue;
         }
+        let synthetic = cand.synthetic_serial();
         let resolved = resolve_candidate_serial(cand);
-        if resolved == target {
+        if resolved == target || synthetic == target {
             match verify_empty_interface(cand) {
                 UsbOpenVerify::Adb(preopened) => {
                     return UsbSelectionOutcome::Matched {
@@ -2651,7 +2677,7 @@ where
                     }
                 }
             }
-        } else if resolved.eq_ignore_ascii_case(target) {
+        } else if resolved.eq_ignore_ascii_case(target) || synthetic.eq_ignore_ascii_case(target) {
             ci_empty_candidates.push((idx, resolved));
         }
     }
@@ -2691,11 +2717,15 @@ where
             UsbSelectionOutcome::OpenError { serial, error }
         }),
         1 => {
-            let (idx, serial, preopened) = ci_matches.swap_remove(0);
-            UsbSelectionOutcome::Matched {
-                candidate: candidates.swap_remove(idx),
-                serial,
-                preopened,
+            if let Some((serial, error)) = first_ci_open_error {
+                UsbSelectionOutcome::OpenError { serial, error }
+            } else {
+                let (idx, serial, preopened) = ci_matches.swap_remove(0);
+                UsbSelectionOutcome::Matched {
+                    candidate: candidates.swap_remove(idx),
+                    serial,
+                    preopened,
+                }
             }
         }
         count => UsbSelectionOutcome::Ambiguous {
@@ -2903,7 +2933,7 @@ impl UsbAdbTransport {
             } => {
                 return Err(DirectAdbError::Usb(format!(
                     "failed to open USB ADB device \"{dev_serial}\": {error} ({})",
-                    usb_open_error_hint(cfg!(target_os = "windows"))
+                    usb_open_error_hint(UsbHostOs::current())
                 )));
             }
         };
@@ -2914,7 +2944,7 @@ impl UsbAdbTransport {
             let device = info.open().wait().map_err(|err| {
                 DirectAdbError::Usb(format!(
                     "failed to open USB ADB device \"{resolved_serial}\": {err} ({})",
-                    usb_open_error_hint(cfg!(target_os = "windows"))
+                    usb_open_error_hint(UsbHostOs::current())
                 ))
             })?;
             let Some(endpoints) = find_adb_usb_endpoints(&device) else {
@@ -4724,10 +4754,11 @@ impl DirectAdbSession {
     /// `keycombination` is missing or sends the keys without their modifiers, or on shell failure.
     pub fn key_chord(&mut self, codes: &[u32]) -> Result<(), DirectAdbError> {
         let sdk = self.android_sdk_level()?;
-        if sdk.is_none_or(|level| level < ANDROID_KEYCOMBINATION_MIN_SDK)
-            || !self.keycombination(codes)?
-        {
+        if sdk.is_none_or(|level| level < ANDROID_KEYCOMBINATION_MIN_SDK) {
             return Err(DirectAdbError::Protocol(key_chord_unsupported_message(sdk)));
+        }
+        if !self.keycombination(codes)? {
+            return Err(DirectAdbError::Protocol(key_chord_rejected_message(sdk)));
         }
         Ok(())
     }
@@ -8423,8 +8454,8 @@ mod tests {
     }
 
     #[test]
-    fn usb_platform_error_hints_differentiate_windows_and_linux() {
-        let win_open = usb_open_error_hint(true);
+    fn usb_platform_error_hints_differentiate_windows_linux_and_other() {
+        let win_open = usb_open_error_hint(UsbHostOs::Windows);
         assert!(win_open.contains("WinUSB"));
         assert!(win_open.contains("Google USB Driver"));
         assert!(win_open.contains("adb.exe"));
@@ -8435,12 +8466,123 @@ mod tests {
         assert!(win_claim.contains("Google USB Driver"));
         assert!(win_claim.contains("adb.exe"));
 
-        let linux_open = usb_open_error_hint(false);
+        let linux_open = usb_open_error_hint(UsbHostOs::Linux);
         assert!(linux_open.contains("udev"));
         assert!(linux_open.contains("/dev/bus/usb"));
+
+        let other_open = usb_open_error_hint(UsbHostOs::Other);
+        assert!(other_open.contains("USB permissions"));
+        assert!(!other_open.contains("udev"));
+        assert!(!other_open.contains("WinUSB"));
 
         let linux_claim = usb_claim_error_hint(false);
         assert!(linux_claim.contains("adb"));
         assert!(!linux_claim.contains("adb.exe"));
+    }
+
+    #[test]
+    fn usb_candidate_selection_case_insensitive_open_error_blocks_wrong_phone_routing() {
+        let other_phone = MockUsbCandidate::adb("other-phone", Some("68e2782c"), None);
+        let blocked_phone =
+            MockUsbCandidate::empty_interfaces("blocked-phone", 0x00, Some("68E2782c"), None);
+
+        match select_usb_adb_candidate(
+            vec![other_phone, blocked_phone],
+            Some("68E2782C"),
+            |_| -> UsbOpenVerify<&'static str, &'static str> {
+                UsbOpenVerify::OpenError("access denied")
+            },
+        ) {
+            UsbSelectionOutcome::OpenError { serial, error } => {
+                assert_eq!(serial, "68E2782c");
+                assert_eq!(error, "access denied");
+            }
+            _ => panic!(
+                "inaccessible case-folded candidate must return OpenError instead of routing to another phone"
+            ),
+        }
+    }
+
+    #[test]
+    fn usb_candidate_selection_keeps_synthetic_id_addressable_after_serial_caches() {
+        let descriptor_phone = MockUsbCandidate::adb("desc-phone", Some("68e2782c"), None);
+        let mut verify_calls = 0usize;
+        match select_usb_adb_candidate(
+            vec![descriptor_phone],
+            Some("usb-18d1-4ee7-bus0-1"),
+            |_| -> UsbOpenVerify<&'static str, ()> {
+                verify_calls += 1;
+                UsbOpenVerify::Adb("opened")
+            },
+        ) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened: None,
+            } => {
+                assert_eq!(candidate.id, "desc-phone");
+                assert_eq!(serial, "68e2782c");
+                assert_eq!(candidate.fetch_calls.get(), 0);
+            }
+            _ => panic!("synthetic ID must stay addressable on cached fast path"),
+        }
+        assert_eq!(verify_calls, 0);
+
+        let empty_phone =
+            MockUsbCandidate::empty_interfaces("empty-phone", 0x00, Some("68e2782c"), None);
+        let mut empty_verify_calls = 0usize;
+        match select_usb_adb_candidate(
+            vec![empty_phone],
+            Some("usb-22d9-2765-bus0-2"),
+            |_| -> UsbOpenVerify<&'static str, ()> {
+                empty_verify_calls += 1;
+                UsbOpenVerify::Adb("verified-handle")
+            },
+        ) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened: Some("verified-handle"),
+            } => {
+                assert_eq!(candidate.id, "empty-phone");
+                assert_eq!(serial, "68e2782c");
+            }
+            _ => panic!("synthetic ID must stay addressable on empty-interface fallback"),
+        }
+        assert_eq!(empty_verify_calls, 1);
+
+        let empty_non_adb =
+            MockUsbCandidate::empty_interfaces("empty-non-adb", 0x00, Some("68e2782c"), None);
+        assert!(matches!(
+            select_usb_adb_candidate(
+                vec![empty_non_adb],
+                Some("usb-22d9-2765-bus0-2"),
+                |_| -> UsbOpenVerify<(), ()> { UsbOpenVerify::NotAdb },
+            ),
+            UsbSelectionOutcome::NotFound
+        ));
+    }
+
+    #[test]
+    fn direct_adb_key_chord_distinguishes_api_33_rejection_from_minimum_sdk_guard() {
+        let (mut session, server) = super::test_support::mock_shell_session("DIRECT", |dest| {
+            if dest == "shell:getprop ro.build.version.sdk" {
+                Some(b"34\n".to_vec())
+            } else if dest.starts_with("shell:input keycombination ") {
+                Some(b"Error: Unknown command 'keycombination'\n".to_vec())
+            } else {
+                Some(Vec::new())
+            }
+        });
+        let err = session
+            .key_chord(&[KEYCODE_CTRL_LEFT, KEYCODE_V])
+            .expect_err("API 34 rejection must surface command failure");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let msg = err.to_string();
+        assert!(msg.contains("rejected `input keycombination`"), "{msg}");
+        assert!(msg.contains("API 34"), "{msg}");
+        assert!(!msg.contains("Android 13 (API 33) or newer"), "{msg}");
     }
 }

@@ -131,6 +131,7 @@ pub fn diff_snapshots(
             refs.insert(old_ref, new_ref);
         }
         let content_changed = element_content_changed(old, new);
+        let size_changed = frame_size_changed(old.frame, new.frame);
         let (dx, dy) = frame_offset(old.frame, new.frame);
         let frame_moved = dx.abs() > FRAME_TOLERANCE_PX || dy.abs() > FRAME_TOLERANCE_PX;
         if frame_moved {
@@ -141,7 +142,7 @@ pub fn diff_snapshots(
         } else {
             offsets.push((0, 0));
         }
-        if content_changed {
+        if content_changed || size_changed {
             changed_elements.push(DiffElement {
                 r#ref: element_ref(new),
                 old_ref: element_ref(old),
@@ -416,6 +417,11 @@ fn frame_offset(a: [i32; 4], b: [i32; 4]) -> (i64, i64) {
         i64::from(b[0]) - i64::from(a[0]),
         i64::from(b[1]) - i64::from(a[1]),
     )
+}
+
+fn frame_size_changed(a: [i32; 4], b: [i32; 4]) -> bool {
+    (i64::from(b[2]) - i64::from(a[2])).abs() > FRAME_TOLERANCE_PX
+        || (i64::from(b[3]) - i64::from(a[3])).abs() > FRAME_TOLERANCE_PX
 }
 
 fn frame_l1(a: [i32; 4], b: [i32; 4]) -> i64 {
@@ -877,5 +883,51 @@ mod tests {
         assert!(diff.changed);
         assert!(diff.app_changed);
         assert!(format_diff_compact(&diff).contains("com.linkedin.android->com.android.settings"));
+    }
+
+    #[test]
+    fn detects_in_place_element_resize_beyond_frame_tolerance() {
+        let base = screen(
+            1,
+            "com.example",
+            vec![el(
+                "e0",
+                "android.view.ViewGroup",
+                "Details",
+                Some("id/details_card"),
+                [20, 200, 400, 80],
+            )],
+        );
+        let jitter = screen(
+            2,
+            "com.example",
+            vec![el(
+                "e0",
+                "android.view.ViewGroup",
+                "Details",
+                Some("id/details_card"),
+                [20, 200, 402, 79],
+            )],
+        );
+        let diff_jitter = diff_snapshots(Some(&base), &jitter, Some(Platform::Android), Vec::new());
+        assert!(!diff_jitter.changed, "{diff_jitter:?}");
+
+        let expanded = screen(
+            3,
+            "com.example",
+            vec![el(
+                "e0",
+                "android.view.ViewGroup",
+                "Details",
+                Some("id/details_card"),
+                [20, 200, 400, 240],
+            )],
+        );
+        let diff_expanded =
+            diff_snapshots(Some(&base), &expanded, Some(Platform::Android), Vec::new());
+        assert!(diff_expanded.changed, "{diff_expanded:?}");
+        assert_eq!(diff_expanded.changed_elements.len(), 1);
+        assert!(diff_expanded.moved.is_empty());
+        assert_eq!(format_diff_compact(&diff_expanded), "diff changed ~1");
     }
 }
