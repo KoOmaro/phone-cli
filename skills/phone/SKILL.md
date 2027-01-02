@@ -95,9 +95,10 @@ phone wda start [--simulator] [--port 8100]
 phone wda status
 phone wda stop
 
-# Read the current UI tree with monotonic seq and e0..eN refs (-i interactive, --read tree|hybrid, --som, --screenshot)
+# Read the current UI tree with monotonic seq and e0..eN refs (-i interactive, --diff, --read tree|hybrid, --som, --screenshot)
 phone snapshot
 phone snapshot -i
+phone snapshot --diff
 phone snapshot -i --read hybrid --som --som-out ./som.png
 phone snapshot -i --screenshot ./screen.png
 phone snapshot -i --screenshot --base64 --json

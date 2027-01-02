@@ -5001,6 +5001,8 @@ where
                     cloud_task_id: None,
                     seq: existing.seq,
                     snapshot: None,
+                    last_observed: None,
+                    actions_since_observed: None,
                 }
             }
         }
@@ -5013,6 +5015,8 @@ where
             cloud_task_id: None,
             seq: 0,
             snapshot: None,
+            last_observed: None,
+            actions_since_observed: None,
         },
     };
 
@@ -6643,10 +6647,14 @@ pub fn run_local_snapshot(
     read: SnapshotReadMode,
     screenshot: Option<&SnapshotScreenshotSpec>,
     som: Option<&SnapshotSomSpec>,
+    diff: bool,
 ) -> Result<CommandOutput, CliError> {
     let fmt = global.output_format();
-    with_local_engine(global, |engine, _| {
-        execute_local_snapshot_or_read(engine, interactive, read, fmt, false, screenshot, som)
+    with_local_engine(global, |engine, session| {
+        let mut out =
+            execute_local_snapshot_or_read(engine, interactive, read, fmt, false, screenshot, som)?;
+        finish_observation(session, engine, &mut out, fmt, diff);
+        Ok(out)
     })
 }
 
@@ -6665,9 +6673,34 @@ pub fn run_local_read(
     som: Option<&SnapshotSomSpec>,
 ) -> Result<CommandOutput, CliError> {
     let fmt = global.read_output_format();
-    with_local_engine(global, |engine, _| {
-        execute_local_snapshot_or_read(engine, interactive, read, fmt, true, screenshot, som)
+    with_local_engine(global, |engine, session| {
+        let mut out =
+            execute_local_snapshot_or_read(engine, interactive, read, fmt, true, screenshot, som)?;
+        finish_observation(session, engine, &mut out, fmt, false);
+        Ok(out)
     })
+}
+
+fn finish_observation<B: lusor_drivers::interact::InteractBackend>(
+    session: &mut PersistedSession,
+    engine: &InteractEngine<B>,
+    out: &mut CommandOutput,
+    format: OutputFormat,
+    diff: bool,
+) {
+    let Some(screen) = engine.active_snapshot().cloned() else {
+        return;
+    };
+    if diff {
+        let report = crate::diff::diff_snapshots(
+            session.last_observed.as_ref(),
+            &screen,
+            session.platform.as_mobile_platform(),
+            session.actions_since_observed.clone().unwrap_or_default(),
+        );
+        crate::diff::attach_diff_output(out, &report, format);
+    }
+    session.record_observation(screen);
 }
 
 /// Executes local `phone tap`.
@@ -6693,6 +6726,7 @@ pub fn run_local_tap(global: &GlobalOptions, spec: &TapSpec) -> Result<CommandOu
                 record_live_action_event_best_effort(mobile_plat, &session.device, &event);
             }
         }
+        session.record_action("tap");
         Ok(out)
     })
 }
@@ -6722,6 +6756,7 @@ pub fn run_local_long_tap(
                 record_live_action_event_best_effort(mobile_plat, &session.device, &event);
             }
         }
+        session.record_action("long-tap");
         Ok(out)
     })
 }
@@ -6749,6 +6784,7 @@ pub fn run_local_type(global: &GlobalOptions, spec: &TypeSpec) -> Result<Command
             let event = LiveActionEvent::type_action("cli", label, point, screen);
             record_live_action_event_best_effort(mobile_plat, &session.device, &event);
         }
+        session.record_action("type");
         Ok(out)
     })
 }
@@ -6796,6 +6832,7 @@ pub fn run_local_swipe(
                 record_live_action_event_best_effort(mobile_plat, &session.device, &event);
             }
         }
+        session.record_action("swipe");
         Ok(out)
     })
 }
@@ -6843,6 +6880,7 @@ pub fn run_local_swipe_catch(
                 record_live_action_event_best_effort(mobile_plat, &session.device, &event);
             }
         }
+        session.record_action("swipe-catch");
         Ok(out)
     })
 }
@@ -6874,6 +6912,7 @@ pub fn run_local_scroll(
             {
                 wheel_res.map_err(|e| CliError::runtime("driver_error", e))?;
                 engine.invalidate();
+                session.record_action("scroll");
                 return Ok(CommandOutput::ok(
                     format!("ok: scrolled {}", direction.as_str()),
                     json!({
@@ -6911,6 +6950,7 @@ pub fn run_local_scroll(
                 record_live_action_event_best_effort(mobile_plat, &session.device, &event);
             }
         }
+        session.record_action("scroll");
         Ok(out)
     })
 }
@@ -6927,6 +6967,7 @@ pub fn run_local_press(global: &GlobalOptions, key: &str) -> Result<CommandOutpu
             let event = LiveActionEvent::banner("cli", "press", format!("press {key}"));
             record_live_action_event_best_effort(mobile_plat, &session.device, &event);
         }
+        session.record_action("press");
         Ok(out)
     })
 }
@@ -6957,6 +6998,7 @@ pub fn run_local_open(global: &GlobalOptions, target: &str) -> Result<CommandOut
             let event = LiveActionEvent::banner("cli", "open", format_open_action_label(target));
             record_live_action_event_best_effort(mobile_plat, &session.device, &event);
         }
+        session.record_action("open");
         Ok(out)
     })
 }

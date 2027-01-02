@@ -259,6 +259,7 @@ fn parses_all_thirteen_verbs_and_aliases() {
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -759,6 +760,8 @@ fn cold_type_res_not_found_preserves_session_and_follow_up_bare_type_omits_false
         cloud_task_id: None,
         seq: focused_snap.seq,
         snapshot: Some(focused_snap.clone()),
+        last_observed: None,
+        actions_since_observed: None,
     };
 
     let mut settling_backend = MockBackend::sample_android();
@@ -1390,6 +1393,8 @@ fn session_persistence_and_locking_work_atomically() {
         cloud_task_id: None,
         seq: 4,
         snapshot: None,
+        last_observed: None,
+        actions_since_observed: None,
     };
     save_session(tmp.path(), &session).expect("save");
     let loaded = load_session_optional(tmp.path(), &key)
@@ -1400,6 +1405,97 @@ fn session_persistence_and_locking_work_atomically() {
 
     // Re-acquiring succeeds after drop
     let _lock2 = SessionLockGuard::acquire(tmp.path(), &key).expect("relock");
+}
+
+#[test]
+fn old_session_files_without_observation_fields_still_load() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = "android-compat";
+    let path = tmp.path().join(format!("{key}.json"));
+    std::fs::write(
+        &path,
+        r#"{
+  "key": "android-compat",
+  "platform": "android",
+  "device": "emulator-5554",
+  "seq": 3,
+  "snapshot": null
+}
+"#,
+    )
+    .expect("write legacy session");
+    let loaded = load_session_optional(tmp.path(), key)
+        .expect("load")
+        .expect("present");
+    assert_eq!(loaded.seq, 3);
+    assert!(loaded.snapshot.is_none());
+    assert!(loaded.last_observed.is_none());
+    assert!(loaded.actions_since_observed.is_none());
+}
+
+#[test]
+fn last_observed_survives_an_action_and_records_the_action() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut session = PersistedSession {
+        key: "android-observe".to_string(),
+        platform: TargetPlatform::Android,
+        device: "emulator-5554".to_string(),
+        endpoint: None,
+        cloud: false,
+        cloud_task_id: None,
+        seq: 1,
+        snapshot: None,
+        last_observed: None,
+        actions_since_observed: None,
+    };
+    let observed = SnapshotScreen {
+        seq: 1,
+        size: Some(ScreenSize::new(1080, 2400)),
+        app: Some("com.example".to_string()),
+        elements: vec![InteractElement {
+            r#ref: Some("e0".to_string()),
+            frame: [10, 20, 30, 40],
+            text: Some("Go".to_string()),
+            desc: None,
+            id: Some("id/go".to_string()),
+            class: "android.widget.Button".to_string(),
+            value: None,
+            range: None,
+            checked: None,
+            selected: None,
+            disabled: None,
+            focused: None,
+            clickable: true,
+        }],
+        formatted: None,
+    };
+    session.record_observation(observed.clone());
+    session.snapshot = None;
+    session.record_action("tap");
+    save_session(tmp.path(), &session).expect("save");
+    let loaded = load_session_optional(tmp.path(), &session.key)
+        .expect("load")
+        .expect("present");
+    assert!(loaded.snapshot.is_none());
+    assert_eq!(loaded.last_observed, Some(observed));
+    assert_eq!(loaded.actions_since_observed, Some(vec!["tap".to_string()]));
+}
+
+#[test]
+fn parses_snapshot_diff_flag() {
+    let parsed = parse_args(&s(&["snapshot", "--diff", "-i"])).expect("snapshot --diff");
+    assert_eq!(
+        parsed.command,
+        Command::Snapshot {
+            interactive: true,
+            read: crate::cli::SnapshotReadMode::Tree,
+            screenshot: None,
+            som: None,
+            diff: true,
+        }
+    );
+    let err = parse_args(&s(&["--cloud", "snapshot", "--diff"])).expect_err("cloud diff");
+    assert_eq!(err.code, "unsupported_cloud_option");
 }
 
 #[cfg(unix)]
@@ -1568,6 +1664,8 @@ fn saved_session_keeps_clickable_edge_row_in_ref_continuity_check() {
         cloud_task_id: None,
         seq: 1,
         snapshot: Some(turn1.state().expect("turn1 state")),
+        last_observed: None,
+        actions_since_observed: None,
     };
     let tmp = tempfile::tempdir().expect("tempdir");
     save_session(tmp.path(), &session).expect("save");
@@ -11910,6 +12008,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 base64: false,
             }),
             som: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -11924,6 +12023,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 base64: false,
             }),
             som: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -11938,6 +12038,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 base64: true,
             }),
             som: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -11952,6 +12053,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 base64: true,
             }),
             som: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -11982,6 +12084,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 base64: false,
             }),
             som: None,
+            diff: false,
         }
     );
 
@@ -12968,6 +13071,7 @@ fn snapshot_screenshot_attachment_png_dimensions_and_mcp_image_content() {
                 base64: true,
             }),
             som: None,
+            diff: false,
         }
     );
 
@@ -18403,6 +18507,7 @@ mod daemon_and_android_dex_tests {
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
                 som: None,
+                diff: false,
             },
         )
         .expect_err("--daemon + --cloud must fail");
@@ -18419,6 +18524,7 @@ mod daemon_and_android_dex_tests {
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
                 som: None,
+                diff: false,
             },
         )
         .expect_err("--daemon + --x86sim-bin must fail");
@@ -20119,6 +20225,7 @@ mod daemon_and_android_dex_tests {
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
                 som: None,
+                diff: false,
             },
         )
         .expect("initial snapshot with single device succeeds");
@@ -20133,6 +20240,7 @@ mod daemon_and_android_dex_tests {
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
                 som: None,
+                diff: false,
             },
         )
         .expect_err("explicit session without device must still check ambiguity");
@@ -20147,6 +20255,7 @@ mod daemon_and_android_dex_tests {
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
                 som: None,
+                diff: false,
             },
         )
         .expect("pinned device succeeds");
@@ -20197,6 +20306,7 @@ mod daemon_and_android_dex_tests {
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         };
         let mut g = GlobalOptions {
             daemon: true,
@@ -20342,6 +20452,7 @@ mod daemon_and_android_dex_tests {
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
                 som: None,
+                diff: false,
             },
         )
         .expect_err("slow discovery must fail with timeout");
@@ -20400,6 +20511,7 @@ mod daemon_and_android_dex_tests {
                     read: crate::cli::SnapshotReadMode::Tree,
                     screenshot: None,
                     som: None,
+                    diff: false,
                 },
             )
         });
@@ -21874,6 +21986,7 @@ mod vision_hybrid_tests {
                     out_path: None,
                     base64: false,
                 }),
+                diff: false,
             }
         );
         assert_eq!(
@@ -21895,6 +22008,7 @@ mod vision_hybrid_tests {
                     out_path: Some("a.png".to_string()),
                     base64: false,
                 }),
+                diff: false,
             }
         );
         assert_eq!(
@@ -21909,6 +22023,7 @@ mod vision_hybrid_tests {
                     out_path: Some("out.png".to_string()),
                     base64: true,
                 }),
+                diff: false,
             }
         );
 
@@ -22381,6 +22496,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     out_path: None,
                     base64: true,
                 }),
+                diff: false,
             }
         );
 
@@ -22400,6 +22516,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     out_path: None,
                     base64: true,
                 }),
+                diff: false,
             }
         );
 
@@ -22630,6 +22747,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     out_path: Some(som_out.to_string_lossy().into_owned()),
                     base64: false,
                 }),
+                diff: false,
             },
         )
         .expect("daemon hybrid som snapshot");
@@ -23675,6 +23793,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         },
     )
     .expect("snapshot on endpoint A");
@@ -23707,6 +23826,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         },
     )
     .expect("fresh snapshot on endpoint B");
@@ -23750,6 +23870,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         },
     )
     .expect_err("slow resolver must time out");
@@ -24467,6 +24588,7 @@ fn daemon_discovered_wda_endpoint_change_invalidates_refs_and_reopens_actor() {
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         },
     )
     .expect("snapshot on discovered :8100");
@@ -24500,6 +24622,7 @@ fn daemon_discovered_wda_endpoint_change_invalidates_refs_and_reopens_actor() {
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
             som: None,
+            diff: false,
         },
     )
     .expect("fresh snapshot on discovered :8200");
@@ -25300,6 +25423,8 @@ fn macos_host_gating_and_phone_auto_selection_isolation() {
         cloud_task_id: None,
         seq: 2,
         snapshot: None,
+        last_observed: None,
+        actions_since_observed: None,
     };
     save_session(tmp.path(), &sess).expect("save macos session");
     let loaded = load_session_optional(tmp.path(), &key)
@@ -25633,6 +25758,7 @@ fn macos_target_rejects_conflicting_mobile_transports_and_cloud_cdp() {
             read: crate::cli::SnapshotReadMode::default(),
             screenshot: None,
             som: None,
+            diff: false,
         },
     )
     .expect_err("dispatch_command must reject -d macos + wda_url");
@@ -26752,6 +26878,7 @@ fn unpaired_ios_host_fails_cleanly_without_auto_pairing() {
             read: crate::cli::SnapshotReadMode::Tree,
             som: None,
             screenshot: None,
+            diff: false,
         },
     )
     .expect_err("unpaired snapshot");
