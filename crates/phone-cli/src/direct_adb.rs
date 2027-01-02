@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
 use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
+use aws_lc_rs::rsa::{KeyPair as AwsLcRsaKeyPair, KeySize as AwsLcRsaKeySize};
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
@@ -50,7 +52,6 @@ use nusb::{
 };
 use rsa::pkcs1::{DecodeRsaPrivateKey, LineEnding};
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rsa::rand_core::{CryptoRng, Error as RandError, RngCore};
 use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -555,39 +556,6 @@ impl AdbPacket {
     }
 }
 
-/// Safe CSPRNG adapter backed by `aws_lc_rs::rand::fill` for `rsa::rand_core`.
-struct AwsLcRng;
-
-impl RngCore for AwsLcRng {
-    fn next_u32(&mut self) -> u32 {
-        let mut buf = [0u8; 4];
-        self.fill_bytes(&mut buf);
-        u32::from_le_bytes(buf)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut buf = [0u8; 8];
-        self.fill_bytes(&mut buf);
-        u64::from_le_bytes(buf)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        assert!(
-            aws_lc_rs::rand::fill(dest).is_ok(),
-            "aws-lc-rs CSPRNG failure"
-        );
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RandError> {
-        aws_lc_rs::rand::fill(dest).map_err(|_| {
-            // INVARIANT: NonZeroU32::new(1) is always Some.
-            RandError::from(std::num::NonZeroU32::MIN)
-        })
-    }
-}
-
-impl CryptoRng for AwsLcRng {}
-
 fn fill_random(buf: &mut [u8]) -> Result<(), DirectAdbError> {
     aws_lc_rs::rand::fill(buf)
         .map_err(|_| DirectAdbError::Key("CSPRNG failed to generate random bytes".to_string()))
@@ -637,9 +605,13 @@ impl AdbKeyPair {
     ///
     /// Returns [`DirectAdbError::Key`] if key generation fails.
     pub fn generate_in_memory() -> Result<Self, DirectAdbError> {
-        let mut rng = AwsLcRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048)
-            .map_err(|err| DirectAdbError::Key(format!("RSA-2048 generation failed: {err}")))?;
+        let key_pair = AwsLcRsaKeyPair::generate(AwsLcRsaKeySize::Rsa2048)
+            .map_err(|_| DirectAdbError::Key("RSA-2048 generation failed".to_string()))?;
+        let pkcs8: Pkcs8V1Der<'static> = key_pair
+            .as_der()
+            .map_err(|_| DirectAdbError::Key("RSA-2048 PKCS#8 export failed".to_string()))?;
+        let private = RsaPrivateKey::from_pkcs8_der(pkcs8.as_ref())
+            .map_err(|err| DirectAdbError::Key(format!("RSA-2048 PKCS#8 decode failed: {err}")))?;
         let public = RsaPublicKey::from(&private);
         Ok(Self {
             private,
