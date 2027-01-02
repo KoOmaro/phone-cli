@@ -7,17 +7,17 @@ class PhoneCli < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/lusor-ai/phone-cli/releases/download/v#{version}/phone-cli-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "8f7b5b7801f4b508605321d33d4e919c9cf4eae282cea10d004906944f2cca22"
+      sha256 "01ffda94e42a10c932c43a2eb320040aea4bb991a43330bf2b3193246f7dce7c"
     else
       url "https://github.com/lusor-ai/phone-cli/releases/download/v#{version}/phone-cli-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "054ac431afce70cfff8d29e1b9ba04c655c298f783202f8b53294d5e01e99366"
+      sha256 "ea39561eb6b85fbf7eef1bec14c7efc39c027f1b055b8c94d2774e9c7a7575f9"
     end
   end
 
   on_linux do
     depends_on arch: :x86_64
     url "https://github.com/lusor-ai/phone-cli/releases/download/v#{version}/phone-cli-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "8495c20557b4bc65feb16ec04ae2efcbfb711283bdb5906b2a78090da3be11e4"
+    sha256 "c16ee610ccb8ebf2d7d1de39df53c1c3e91ee1aa10b367f7d35ebac931904211"
   end
 
   def install
