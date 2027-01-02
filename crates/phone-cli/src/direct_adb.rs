@@ -2422,30 +2422,301 @@ impl DirectUsbAdbDevice {
     }
 }
 
-fn has_adb_usb_interface(info: &nusb::DeviceInfo) -> bool {
-    info.interfaces().any(|intf| {
-        intf.class() == ADB_USB_CLASS
-            && intf.subclass() == ADB_USB_SUBCLASS
-            && intf.protocol() == ADB_USB_PROTOCOL
-    })
+const USB_CLASS_HUB: u8 = 0x09;
+
+const fn is_adb_usb_triple(class: u8, subclass: u8, protocol: u8) -> bool {
+    class == ADB_USB_CLASS && subclass == ADB_USB_SUBCLASS && protocol == ADB_USB_PROTOCOL
 }
 
-fn usb_device_serial(info: &nusb::DeviceInfo) -> String {
-    info.serial_number()
-        .map(str::trim)
+fn has_adb_usb_descriptor(
+    device_triple: (u8, u8, u8),
+    interfaces: impl IntoIterator<Item = (u8, u8, u8)>,
+) -> bool {
+    is_adb_usb_triple(device_triple.0, device_triple.1, device_triple.2)
+        || interfaces
+            .into_iter()
+            .any(|(class, subclass, protocol)| is_adb_usb_triple(class, subclass, protocol))
+}
+
+fn has_adb_usb_interface(info: &nusb::DeviceInfo) -> bool {
+    has_adb_usb_descriptor(
+        (info.class(), info.subclass(), info.protocol()),
+        info.interfaces()
+            .map(|intf| (intf.class(), intf.subclass(), intf.protocol())),
+    )
+}
+
+fn normalize_usb_serial(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(
-            || {
-                format!(
-                    "usb-{:04x}-{:04x}-{}-{}",
-                    info.vendor_id(),
-                    info.product_id(),
-                    info.bus_id(),
-                    info.device_address()
-                )
+        .map(ToString::to_string)
+}
+
+fn synthetic_usb_serial(info: &nusb::DeviceInfo) -> String {
+    format!(
+        "usb-{:04x}-{:04x}-{}-{}",
+        info.vendor_id(),
+        info.product_id(),
+        info.bus_id(),
+        info.device_address()
+    )
+}
+
+trait UsbAdbCandidate {
+    fn has_adb_descriptor(&self) -> bool;
+    fn has_empty_interfaces(&self) -> bool;
+    fn is_hub(&self) -> bool;
+    fn cached_serial(&self) -> Option<&str>;
+    fn synthetic_serial(&self) -> String;
+    fn fetch_serial(&self) -> Option<String>;
+}
+
+impl UsbAdbCandidate for nusb::DeviceInfo {
+    fn has_adb_descriptor(&self) -> bool {
+        has_adb_usb_interface(self)
+    }
+
+    fn has_empty_interfaces(&self) -> bool {
+        self.interfaces().next().is_none()
+    }
+
+    fn is_hub(&self) -> bool {
+        self.class() == USB_CLASS_HUB
+    }
+
+    fn cached_serial(&self) -> Option<&str> {
+        self.serial_number()
+    }
+
+    fn synthetic_serial(&self) -> String {
+        synthetic_usb_serial(self)
+    }
+
+    fn fetch_serial(&self) -> Option<String> {
+        self.get_serial_number_string().wait().ok().flatten()
+    }
+}
+
+fn resolve_candidate_serial(candidate: &impl UsbAdbCandidate) -> String {
+    if let Some(cached) = normalize_usb_serial(candidate.cached_serial()) {
+        return cached;
+    }
+    candidate
+        .fetch_serial()
+        .as_deref()
+        .and_then(|s| normalize_usb_serial(Some(s)))
+        .unwrap_or_else(|| candidate.synthetic_serial())
+}
+
+fn usb_device_serial_with_fetch(info: &nusb::DeviceInfo) -> String {
+    resolve_candidate_serial(info)
+}
+
+const fn usb_open_error_hint(is_windows: bool) -> &'static str {
+    if is_windows {
+        "on Windows, ensure the ADB interface uses the WinUSB or Google USB Driver and stop any running `adb.exe` server"
+    } else {
+        "on Linux, check udev permissions for /dev/bus/usb"
+    }
+}
+
+const fn usb_claim_error_hint(is_windows: bool) -> &'static str {
+    if is_windows {
+        "on Windows, ensure the ADB interface uses the WinUSB or Google USB Driver and stop any running `adb.exe` server holding the USB interface"
+    } else {
+        "stop any running `adb` daemon holding the USB interface"
+    }
+}
+
+enum UsbOpenVerify<O, E> {
+    Adb(O),
+    NotAdb,
+    OpenError(E),
+}
+
+enum UsbSelectionOutcome<C, O, E> {
+    Matched {
+        candidate: C,
+        serial: String,
+        preopened: Option<O>,
+    },
+    NotFound,
+    Ambiguous {
+        count: usize,
+        case_insensitive: bool,
+    },
+    OpenError {
+        serial: String,
+        error: E,
+    },
+}
+
+fn select_usb_adb_candidate<C, O, E, F>(
+    mut candidates: Vec<C>,
+    requested_serial: Option<&str>,
+    mut verify_empty_interface: F,
+) -> UsbSelectionOutcome<C, O, E>
+where
+    C: UsbAdbCandidate,
+    F: FnMut(&C) -> UsbOpenVerify<O, E>,
+{
+    let Some(target) = requested_serial else {
+        let adb_indices: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cand)| cand.has_adb_descriptor().then_some(idx))
+            .collect();
+        return match adb_indices.as_slice() {
+            [] => UsbSelectionOutcome::NotFound,
+            &[idx] => {
+                let serial = resolve_candidate_serial(&candidates[idx]);
+                UsbSelectionOutcome::Matched {
+                    candidate: candidates.swap_remove(idx),
+                    serial,
+                    preopened: None,
+                }
+            }
+            _ => UsbSelectionOutcome::Ambiguous {
+                count: adb_indices.len(),
+                case_insensitive: false,
             },
-            ToString::to_string,
-        )
+        };
+    };
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if !cand.has_adb_descriptor() {
+            continue;
+        }
+        let fast_serial =
+            normalize_usb_serial(cand.cached_serial()).unwrap_or_else(|| cand.synthetic_serial());
+        if fast_serial == target {
+            return UsbSelectionOutcome::Matched {
+                candidate: candidates.swap_remove(idx),
+                serial: fast_serial,
+                preopened: None,
+            };
+        }
+    }
+
+    select_usb_adb_candidate_fallback(candidates, target, &mut verify_empty_interface)
+}
+
+fn select_usb_adb_candidate_fallback<C, O, E, F>(
+    mut candidates: Vec<C>,
+    target: &str,
+    verify_empty_interface: &mut F,
+) -> UsbSelectionOutcome<C, O, E>
+where
+    C: UsbAdbCandidate,
+    F: FnMut(&C) -> UsbOpenVerify<O, E>,
+{
+    let mut ci_adb_matches: Vec<(usize, String)> = Vec::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        if !cand.has_adb_descriptor() {
+            continue;
+        }
+        let resolved = resolve_candidate_serial(cand);
+        if resolved == target {
+            return UsbSelectionOutcome::Matched {
+                candidate: candidates.swap_remove(idx),
+                serial: resolved,
+                preopened: None,
+            };
+        }
+        if resolved.eq_ignore_ascii_case(target) {
+            ci_adb_matches.push((idx, resolved));
+        }
+    }
+
+    let mut ci_empty_candidates: Vec<(usize, String)> = Vec::new();
+    let mut first_exact_open_error: Option<(String, E)> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        if cand.has_adb_descriptor() || cand.is_hub() || !cand.has_empty_interfaces() {
+            continue;
+        }
+        let resolved = resolve_candidate_serial(cand);
+        if resolved == target {
+            match verify_empty_interface(cand) {
+                UsbOpenVerify::Adb(preopened) => {
+                    return UsbSelectionOutcome::Matched {
+                        candidate: candidates.swap_remove(idx),
+                        serial: resolved,
+                        preopened: Some(preopened),
+                    };
+                }
+                UsbOpenVerify::NotAdb => {}
+                UsbOpenVerify::OpenError(error) => {
+                    if first_exact_open_error.is_none() {
+                        first_exact_open_error = Some((resolved, error));
+                    }
+                }
+            }
+        } else if resolved.eq_ignore_ascii_case(target) {
+            ci_empty_candidates.push((idx, resolved));
+        }
+    }
+
+    if let Some((serial, error)) = first_exact_open_error {
+        return UsbSelectionOutcome::OpenError { serial, error };
+    }
+
+    if ci_adb_matches.len() > 1 {
+        return UsbSelectionOutcome::Ambiguous {
+            count: ci_adb_matches.len(),
+            case_insensitive: true,
+        };
+    }
+
+    let mut ci_matches: Vec<(usize, String, Option<O>)> = ci_adb_matches
+        .into_iter()
+        .map(|(idx, serial)| (idx, serial, None))
+        .collect();
+    let mut first_ci_open_error: Option<(String, E)> = None;
+    for (idx, serial) in ci_empty_candidates {
+        match verify_empty_interface(&candidates[idx]) {
+            UsbOpenVerify::Adb(preopened) => {
+                ci_matches.push((idx, serial, Some(preopened)));
+            }
+            UsbOpenVerify::NotAdb => {}
+            UsbOpenVerify::OpenError(error) => {
+                if first_ci_open_error.is_none() {
+                    first_ci_open_error = Some((serial, error));
+                }
+            }
+        }
+    }
+
+    match ci_matches.len() {
+        0 => first_ci_open_error.map_or(UsbSelectionOutcome::NotFound, |(serial, error)| {
+            UsbSelectionOutcome::OpenError { serial, error }
+        }),
+        1 => {
+            let (idx, serial, preopened) = ci_matches.swap_remove(0);
+            UsbSelectionOutcome::Matched {
+                candidate: candidates.swap_remove(idx),
+                serial,
+                preopened,
+            }
+        }
+        count => UsbSelectionOutcome::Ambiguous {
+            count,
+            case_insensitive: true,
+        },
+    }
+}
+
+type PreopenedUsbAdb = (UsbDevice, (u8, u8, u8, usize));
+
+fn open_and_verify_adb_endpoints(
+    info: &nusb::DeviceInfo,
+) -> UsbOpenVerify<PreopenedUsbAdb, nusb::Error> {
+    match info.open().wait() {
+        Ok(device) => match find_adb_usb_endpoints(&device) {
+            Some(endpoints) => UsbOpenVerify::Adb((device, endpoints)),
+            None => UsbOpenVerify::NotAdb,
+        },
+        Err(err) => UsbOpenVerify::OpenError(err),
+    }
 }
 
 /// Enumerates connected USB Android devices exposing the ADB interface (`0xFF/0x42/0x01`).
@@ -2462,7 +2733,7 @@ pub fn list_usb_devices() -> Result<Vec<DirectUsbAdbDevice>, DirectAdbError> {
         if !has_adb_usb_interface(&info) {
             continue;
         }
-        let serial = usb_device_serial(&info);
+        let serial = usb_device_serial_with_fetch(&info);
 
         let (interface_number, bulk_in, bulk_out, max_packet_size) =
             if let Ok(opened) = info.open().wait() {
@@ -2470,11 +2741,7 @@ pub fn list_usb_devices() -> Result<Vec<DirectUsbAdbDevice>, DirectAdbError> {
             } else {
                 let intf_num = info
                     .interfaces()
-                    .find(|i| {
-                        i.class() == ADB_USB_CLASS
-                            && i.subclass() == ADB_USB_SUBCLASS
-                            && i.protocol() == ADB_USB_PROTOCOL
-                    })
+                    .find(|i| is_adb_usb_triple(i.class(), i.subclass(), i.protocol()))
                     .map_or(0, nusb::InterfaceInfo::interface_number);
                 (intf_num, 0, 0, 512)
             };
@@ -2594,44 +2861,68 @@ impl UsbAdbTransport {
     /// Returns [`DirectAdbError::DeviceNotFound`] or [`DirectAdbError::Usb`] when no matching
     /// device exists or the interface cannot be claimed.
     pub fn open(serial: Option<&str>, timeout: Duration) -> Result<Self, DirectAdbError> {
-        let devices = nusb::list_devices()
+        let devices: Vec<nusb::DeviceInfo> = nusb::list_devices()
             .wait()
-            .map_err(|err| DirectAdbError::Usb(format!("USB enumeration failed: {err}")))?;
+            .map_err(|err| DirectAdbError::Usb(format!("USB enumeration failed: {err}")))?
+            .collect();
 
-        let mut matching = Vec::new();
-        for info in devices {
-            if !has_adb_usb_interface(&info) {
-                continue;
+        let (resolved_serial, info, preopened) = match select_usb_adb_candidate(
+            devices,
+            serial,
+            open_and_verify_adb_endpoints,
+        ) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened,
+            } => (serial, candidate, preopened),
+            UsbSelectionOutcome::NotFound => {
+                return Err(DirectAdbError::DeviceNotFound(match serial {
+                    Some(s) => format!("no USB ADB device with serial \"{s}\""),
+                    None => "no USB ADB devices connected".to_string(),
+                }));
             }
-            let dev_serial = usb_device_serial(&info);
-            if serial.is_none() || serial == Some(dev_serial.as_str()) {
-                matching.push((dev_serial, info));
+            UsbSelectionOutcome::Ambiguous {
+                count,
+                case_insensitive,
+            } => {
+                return Err(DirectAdbError::InvalidInput(
+                        match (serial, case_insensitive) {
+                            (Some(s), true) => format!(
+                                "multiple USB ADB devices match serial \"{s}\" case-insensitively ({count}); pass the exact --device <serial>"
+                            ),
+                            _ => format!(
+                                "multiple USB ADB devices connected ({count}); pass --device <serial>"
+                            ),
+                        },
+                    ));
             }
-        }
+            UsbSelectionOutcome::OpenError {
+                serial: dev_serial,
+                error,
+            } => {
+                return Err(DirectAdbError::Usb(format!(
+                    "failed to open USB ADB device \"{dev_serial}\": {error} ({})",
+                    usb_open_error_hint(cfg!(target_os = "windows"))
+                )));
+            }
+        };
 
-        if matching.is_empty() {
-            return Err(DirectAdbError::DeviceNotFound(match serial {
-                Some(s) => format!("no USB ADB device with serial \"{s}\""),
-                None => "no USB ADB devices connected".to_string(),
-            }));
-        }
-        if serial.is_none() && matching.len() > 1 {
-            return Err(DirectAdbError::InvalidInput(format!(
-                "multiple USB ADB devices connected ({}); pass --device <serial>",
-                matching.len()
-            )));
-        }
-
-        let (resolved_serial, info) = matching.remove(0);
-        let device = info.open().wait().map_err(|err| {
-            DirectAdbError::Usb(format!(
-                "failed to open USB ADB device \"{resolved_serial}\": {err} (on Linux, check udev permissions for /dev/bus/usb)"
-            ))
-        })?;
-        let Some((intf_num, bulk_in, bulk_out, _mps)) = find_adb_usb_endpoints(&device) else {
-            return Err(DirectAdbError::Usb(format!(
-                "USB device \"{resolved_serial}\" has no valid ADB bulk IN/OUT endpoints"
-            )));
+        let (device, (intf_num, bulk_in, bulk_out, _mps)) = if let Some(opened) = preopened {
+            opened
+        } else {
+            let device = info.open().wait().map_err(|err| {
+                DirectAdbError::Usb(format!(
+                    "failed to open USB ADB device \"{resolved_serial}\": {err} ({})",
+                    usb_open_error_hint(cfg!(target_os = "windows"))
+                ))
+            })?;
+            let Some(endpoints) = find_adb_usb_endpoints(&device) else {
+                return Err(DirectAdbError::Usb(format!(
+                    "USB device \"{resolved_serial}\" has no valid ADB bulk IN/OUT endpoints"
+                )));
+            };
+            (device, endpoints)
         };
 
         let interface = device
@@ -2640,7 +2931,8 @@ impl UsbAdbTransport {
             .or_else(|_| device.claim_interface(intf_num).wait())
             .map_err(|err| {
                 DirectAdbError::Usb(format!(
-                    "failed to claim USB ADB interface {intf_num} on \"{resolved_serial}\": {err} (stop any running `adb` daemon holding the USB interface)"
+                    "failed to claim USB ADB interface {intf_num} on \"{resolved_serial}\": {err} ({})",
+                    usb_claim_error_hint(cfg!(target_os = "windows"))
                 ))
             })?;
 
@@ -2670,25 +2962,43 @@ impl UsbAdbTransport {
         let Ok(devices) = nusb::list_devices().wait() else {
             return UsbProbeOpenOutcome::Unavailable;
         };
-        let Some((resolved_serial, info)) = devices
-            .into_iter()
-            .filter(has_adb_usb_interface)
-            .map(|info| (usb_device_serial(&info), info))
-            .find(|(dev_serial, _)| dev_serial == serial)
-        else {
-            return UsbProbeOpenOutcome::Unavailable;
+        let (resolved_serial, info, preopened) = match select_usb_adb_candidate(
+            devices.collect(),
+            Some(serial),
+            open_and_verify_adb_endpoints,
+        ) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened,
+            } => (serial, candidate, preopened),
+            UsbSelectionOutcome::OpenError { error, .. } => {
+                return match error.kind() {
+                    UsbErrorKind::PermissionDenied => UsbProbeOpenOutcome::PermissionDenied,
+                    UsbErrorKind::Busy => UsbProbeOpenOutcome::Busy,
+                    _ => UsbProbeOpenOutcome::Unavailable,
+                };
+            }
+            UsbSelectionOutcome::NotFound | UsbSelectionOutcome::Ambiguous { .. } => {
+                return UsbProbeOpenOutcome::Unavailable;
+            }
         };
 
-        let device = match info.open().wait() {
-            Ok(device) => device,
-            Err(err) if err.kind() == UsbErrorKind::PermissionDenied => {
-                return UsbProbeOpenOutcome::PermissionDenied;
-            }
-            Err(err) if err.kind() == UsbErrorKind::Busy => return UsbProbeOpenOutcome::Busy,
-            Err(_) => return UsbProbeOpenOutcome::Unavailable,
-        };
-        let Some((intf_num, bulk_in, bulk_out, _mps)) = find_adb_usb_endpoints(&device) else {
-            return UsbProbeOpenOutcome::Unavailable;
+        let (device, (intf_num, bulk_in, bulk_out, _mps)) = if let Some(opened) = preopened {
+            opened
+        } else {
+            let device = match info.open().wait() {
+                Ok(device) => device,
+                Err(err) if err.kind() == UsbErrorKind::PermissionDenied => {
+                    return UsbProbeOpenOutcome::PermissionDenied;
+                }
+                Err(err) if err.kind() == UsbErrorKind::Busy => return UsbProbeOpenOutcome::Busy,
+                Err(_) => return UsbProbeOpenOutcome::Unavailable,
+            };
+            let Some(endpoints) = find_adb_usb_endpoints(&device) else {
+                return UsbProbeOpenOutcome::Unavailable;
+            };
+            (device, endpoints)
         };
         let interface = match device.claim_interface(intf_num).wait() {
             Ok(interface) => interface,
@@ -7795,5 +8105,342 @@ mod tests {
             .expect("shell should drain stale other-stream WRTE");
         server.join().expect("server");
         assert_eq!(output, "ok\n");
+    }
+
+    struct MockUsbCandidate {
+        id: &'static str,
+        device_triple: (u8, u8, u8),
+        interfaces: Vec<(u8, u8, u8)>,
+        cached_serial: Option<&'static str>,
+        fetched_serial: Option<&'static str>,
+        synthetic_serial: &'static str,
+        fetch_calls: std::cell::Cell<usize>,
+    }
+
+    impl MockUsbCandidate {
+        fn adb(
+            id: &'static str,
+            cached: Option<&'static str>,
+            fetched: Option<&'static str>,
+        ) -> Self {
+            Self {
+                id,
+                device_triple: (0x00, 0x00, 0x00),
+                interfaces: vec![(ADB_USB_CLASS, ADB_USB_SUBCLASS, ADB_USB_PROTOCOL)],
+                cached_serial: cached,
+                fetched_serial: fetched,
+                synthetic_serial: "usb-18d1-4ee7-bus0-1",
+                fetch_calls: std::cell::Cell::new(0),
+            }
+        }
+
+        fn empty_interfaces(
+            id: &'static str,
+            device_class: u8,
+            cached: Option<&'static str>,
+            fetched: Option<&'static str>,
+        ) -> Self {
+            Self {
+                id,
+                device_triple: (device_class, 0x00, 0x00),
+                interfaces: Vec::new(),
+                cached_serial: cached,
+                fetched_serial: fetched,
+                synthetic_serial: "usb-22d9-2765-bus0-2",
+                fetch_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl UsbAdbCandidate for MockUsbCandidate {
+        fn has_adb_descriptor(&self) -> bool {
+            has_adb_usb_descriptor(self.device_triple, self.interfaces.iter().copied())
+        }
+
+        fn has_empty_interfaces(&self) -> bool {
+            self.interfaces.is_empty()
+        }
+
+        fn is_hub(&self) -> bool {
+            self.device_triple.0 == USB_CLASS_HUB
+        }
+
+        fn cached_serial(&self) -> Option<&str> {
+            self.cached_serial
+        }
+
+        fn synthetic_serial(&self) -> String {
+            self.synthetic_serial.to_string()
+        }
+
+        fn fetch_serial(&self) -> Option<String> {
+            self.fetch_calls.set(self.fetch_calls.get() + 1);
+            self.fetched_serial.map(ToString::to_string)
+        }
+    }
+
+    #[test]
+    fn has_adb_usb_descriptor_matches_device_level_and_interface_level() {
+        assert!(has_adb_usb_descriptor(
+            (ADB_USB_CLASS, ADB_USB_SUBCLASS, ADB_USB_PROTOCOL),
+            std::iter::empty(),
+        ));
+        assert!(has_adb_usb_descriptor(
+            (0x00, 0x00, 0x00),
+            [
+                (0x08, 0x06, 0x50),
+                (ADB_USB_CLASS, ADB_USB_SUBCLASS, ADB_USB_PROTOCOL)
+            ],
+        ));
+        assert!(!has_adb_usb_descriptor(
+            (0x00, 0x00, 0x00),
+            [(0x03, 0x01, 0x02)],
+        ));
+        assert!(!has_adb_usb_descriptor(
+            (USB_CLASS_HUB, 0x00, 0x01),
+            std::iter::empty(),
+        ));
+    }
+
+    #[test]
+    fn usb_candidate_selection_cached_exact_fast_path_performs_zero_extra_io() {
+        let mut uncached = MockUsbCandidate::adb("uncached", None, Some("other"));
+        uncached.synthetic_serial = "usb-18d1-4ee7-bus0-9";
+        let target = MockUsbCandidate::adb("target", Some(" 68e2782c "), Some("should-not-fetch"));
+        let empty = MockUsbCandidate::empty_interfaces("empty", 0x00, None, Some("68e2782c"));
+        let mut verify_calls = 0usize;
+
+        let outcome = select_usb_adb_candidate(
+            vec![uncached, target, empty],
+            Some("68e2782c"),
+            |_| -> UsbOpenVerify<&'static str, &'static str> {
+                verify_calls += 1;
+                UsbOpenVerify::Adb("opened")
+            },
+        );
+
+        assert_eq!(verify_calls, 0);
+        match outcome {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened,
+            } => {
+                assert_eq!(candidate.id, "target");
+                assert_eq!(serial, "68e2782c");
+                assert_eq!(preopened, None);
+                assert_eq!(candidate.fetch_calls.get(), 0);
+            }
+            _ => panic!("expected cached fast-path match"),
+        }
+    }
+
+    #[test]
+    fn usb_candidate_selection_fetches_uncached_serial_on_fallback() {
+        let adb_uncached = MockUsbCandidate::adb("nord4", None, Some("68e2782c"));
+        let mut verify_calls = 0usize;
+
+        let outcome = select_usb_adb_candidate(
+            vec![adb_uncached],
+            Some("68e2782c"),
+            |_| -> UsbOpenVerify<&'static str, &'static str> {
+                verify_calls += 1;
+                UsbOpenVerify::NotAdb
+            },
+        );
+
+        assert_eq!(verify_calls, 0);
+        match outcome {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened,
+            } => {
+                assert_eq!(candidate.id, "nord4");
+                assert_eq!(serial, "68e2782c");
+                assert_eq!(preopened, None);
+                assert_eq!(candidate.fetch_calls.get(), 1);
+            }
+            _ => panic!("expected uncached serial fallback match"),
+        }
+
+        let single_none = MockUsbCandidate::adb("single-uncached", None, Some("68e2782c"));
+        match select_usb_adb_candidate(vec![single_none], None, |_| -> UsbOpenVerify<(), ()> {
+            UsbOpenVerify::NotAdb
+        }) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened: None,
+            } => {
+                assert_eq!(candidate.id, "single-uncached");
+                assert_eq!(serial, "68e2782c");
+                assert_eq!(candidate.fetch_calls.get(), 1);
+            }
+            _ => panic!("expected single-device uncached serial resolution"),
+        }
+    }
+
+    #[test]
+    fn usb_candidate_selection_empty_interfaces_fallback_skips_hubs_and_verifies_endpoints() {
+        let hub = MockUsbCandidate::empty_interfaces("hub", USB_CLASS_HUB, Some("68e2782c"), None);
+        let non_adb = MockUsbCandidate::empty_interfaces("storage", 0x00, Some("68e2782c"), None);
+        let winusb_phone =
+            MockUsbCandidate::empty_interfaces("winusb-phone", 0x00, None, Some("68e2782c"));
+        let mut verified_ids = Vec::new();
+
+        let outcome = select_usb_adb_candidate(
+            vec![hub, non_adb, winusb_phone],
+            Some("68e2782c"),
+            |cand| -> UsbOpenVerify<&'static str, &'static str> {
+                verified_ids.push(cand.id);
+                if cand.id == "winusb-phone" {
+                    UsbOpenVerify::Adb("preopened-handle")
+                } else {
+                    UsbOpenVerify::NotAdb
+                }
+            },
+        );
+
+        assert_eq!(verified_ids, vec!["storage", "winusb-phone"]);
+        match outcome {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened,
+            } => {
+                assert_eq!(candidate.id, "winusb-phone");
+                assert_eq!(serial, "68e2782c");
+                assert_eq!(preopened, Some("preopened-handle"));
+                assert_eq!(candidate.fetch_calls.get(), 1);
+            }
+            _ => panic!("expected verified empty-interfaces fallback match"),
+        }
+
+        let blocked = MockUsbCandidate::empty_interfaces("blocked", 0x00, Some("68e2782c"), None);
+        match select_usb_adb_candidate(
+            vec![blocked],
+            Some("68e2782c"),
+            |_| -> UsbOpenVerify<(), &'static str> { UsbOpenVerify::OpenError("access denied") },
+        ) {
+            UsbSelectionOutcome::OpenError { serial, error } => {
+                assert_eq!(serial, "68e2782c");
+                assert_eq!(error, "access denied");
+            }
+            _ => panic!("expected exact empty-interfaces open error"),
+        }
+
+        let mut none_verify_calls = 0usize;
+        let empty_only = MockUsbCandidate::empty_interfaces("phone", 0x00, Some("68e2782c"), None);
+        let none_outcome =
+            select_usb_adb_candidate(vec![empty_only], None, |_| -> UsbOpenVerify<(), ()> {
+                none_verify_calls += 1;
+                UsbOpenVerify::Adb(())
+            });
+        assert_eq!(none_verify_calls, 0);
+        assert!(matches!(none_outcome, UsbSelectionOutcome::NotFound));
+    }
+
+    #[test]
+    fn usb_candidate_selection_case_insensitive_fallback_and_ambiguity_preservation() {
+        let lower_adb = MockUsbCandidate::adb("lower", Some("68e2782c"), None);
+        let exact_empty =
+            MockUsbCandidate::empty_interfaces("exact-upper", 0x00, Some("68E2782C"), None);
+        match select_usb_adb_candidate(
+            vec![lower_adb, exact_empty],
+            Some("68E2782C"),
+            |_| -> UsbOpenVerify<&'static str, ()> { UsbOpenVerify::Adb("opened") },
+        ) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened,
+            } => {
+                assert_eq!(candidate.id, "exact-upper");
+                assert_eq!(serial, "68E2782C");
+                assert_eq!(preopened, Some("opened"));
+            }
+            _ => panic!("exact match must win over case-insensitive match"),
+        }
+
+        let single_ci = MockUsbCandidate::adb("ci-only", Some("68e2782c"), None);
+        match select_usb_adb_candidate(
+            vec![single_ci],
+            Some("68E2782C"),
+            |_| -> UsbOpenVerify<(), ()> { UsbOpenVerify::NotAdb },
+        ) {
+            UsbSelectionOutcome::Matched {
+                candidate,
+                serial,
+                preopened: None,
+            } => {
+                assert_eq!(candidate.id, "ci-only");
+                assert_eq!(serial, "68e2782c");
+            }
+            _ => panic!("expected unique case-insensitive match"),
+        }
+
+        let ci_one = MockUsbCandidate::adb("ci-one", Some("68e2782c"), None);
+        let ci_two = MockUsbCandidate::adb("ci-two", Some("68E2782c"), None);
+        assert!(matches!(
+            select_usb_adb_candidate(
+                vec![ci_one, ci_two],
+                Some("68E2782C"),
+                |_| -> UsbOpenVerify<(), ()> { UsbOpenVerify::NotAdb },
+            ),
+            UsbSelectionOutcome::Ambiguous {
+                count: 2,
+                case_insensitive: true,
+            }
+        ));
+
+        let ci_adb = MockUsbCandidate::adb("ci-adb", Some("68e2782c"), None);
+        let ci_empty_adb =
+            MockUsbCandidate::empty_interfaces("ci-empty-adb", 0x00, Some("68E2782c"), None);
+        assert!(matches!(
+            select_usb_adb_candidate(
+                vec![ci_adb, ci_empty_adb],
+                Some("68E2782C"),
+                |_| -> UsbOpenVerify<&'static str, ()> { UsbOpenVerify::Adb("opened") },
+            ),
+            UsbSelectionOutcome::Ambiguous {
+                count: 2,
+                case_insensitive: true,
+            }
+        ));
+
+        let dev1 = MockUsbCandidate::adb("dev1", Some("AAA"), None);
+        let dev2 = MockUsbCandidate::adb("dev2", Some("BBB"), None);
+        assert!(matches!(
+            select_usb_adb_candidate(vec![dev1, dev2], None, |_| -> UsbOpenVerify<(), ()> {
+                UsbOpenVerify::NotAdb
+            }),
+            UsbSelectionOutcome::Ambiguous {
+                count: 2,
+                case_insensitive: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn usb_platform_error_hints_differentiate_windows_and_linux() {
+        let win_open = usb_open_error_hint(true);
+        assert!(win_open.contains("WinUSB"));
+        assert!(win_open.contains("Google USB Driver"));
+        assert!(win_open.contains("adb.exe"));
+        assert!(!win_open.contains("udev"));
+
+        let win_claim = usb_claim_error_hint(true);
+        assert!(win_claim.contains("WinUSB"));
+        assert!(win_claim.contains("Google USB Driver"));
+        assert!(win_claim.contains("adb.exe"));
+
+        let linux_open = usb_open_error_hint(false);
+        assert!(linux_open.contains("udev"));
+        assert!(linux_open.contains("/dev/bus/usb"));
+
+        let linux_claim = usb_claim_error_hint(false);
+        assert!(linux_claim.contains("adb"));
+        assert!(!linux_claim.contains("adb.exe"));
     }
 }
