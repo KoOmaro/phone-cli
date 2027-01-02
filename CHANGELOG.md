@@ -2,6 +2,21 @@
 
 Full release notes are on [GitHub Releases](https://github.com/lusor-ai/phone-cli/releases).
 
+## 0.7.10 (2027-01-02)
+
+### Added
+
+- **Opt-in snapshot diffs (`phone snapshot --diff` and MCP `diff`).** Added zero-extra-device-read snapshot diffing against the session's last observed screen, reporting added, removed, changed (including in-place resizes), and moved elements, foreground app switches, ref remapping, and scroll shifts while ignoring clock ticks and status-bar noise and rejecting stale pre-diff warm daemons cleanly ([#152](https://github.com/lusor-ai/phone-cli/pull/152) by [@onoja123](https://github.com/onoja123)).
+
+### Fixed
+
+- **Android Helper DEX hash-collision node drops.** Replaced `HashSet<Integer>` hash-only cycle tracking in `UiCapture.Walker` with equality-based tracking and deferred `recycle()` cleanup in the bundled MIT `android-engine/classes.dex` so colliding 32-bit `AccessibilityNodeInfo` hashes no longer drop visible calendar days or entire subtrees ([lusor-ai/lusor#255](https://github.com/lusor-ai/lusor/pull/255) by [@murtazabaanihali](https://github.com/murtazabaanihali), fixes [#71](https://github.com/lusor-ai/phone-cli/issues/71), also reported by [@pram66-afk](https://github.com/pram66-afk)).
+- **Android 13+ modifier key chords in `phone press`.** Parsed `ctrl`, `shift`, and `alt` key chords (including `home` and `end` cursor movement) and dispatched `input keycombination` on Android 13 (API 33) and newer across `adb` and Direct ADB, with clear SDK-guard and dispatch-failure errors on older or rejecting builds ([#163](https://github.com/lusor-ai/phone-cli/pull/163) by [@SumantxD](https://github.com/SumantxD), fixes [#118](https://github.com/lusor-ai/phone-cli/issues/118), Reported by [@sandeep97reddy](https://github.com/sandeep97reddy)).
+- **Windows Direct ADB USB device open mismatch.** Kept the zero-extra-I/O fast path on cached `nusb` descriptors while adding uncached serial fetching (`Duration::MAX`), non-hub empty-interface ADB endpoint inspection, device-level `0xFF/0x42/0x01` matching, synthetic ID continuity, case-insensitive open-error protection, and platform-specific Windows, Linux, and macOS open hints (fixes [#147](https://github.com/lusor-ai/phone-cli/issues/147), Reported by [@astaXmjy](https://github.com/astaXmjy)).
+- **Direct ADB `type --clear` on Android 12 and older.** Aligned `DirectAdbSession::clear_focused` with `AdbClient::clear_focused` so Android 12 and older skip `input keycombination` and clear via `KEYCODE_MOVE_END` plus the focused single-line `EditText` character count instead of silently failing or typing a literal `a`.
+- **Zero-width space label fallback.** Treated whitespace-only and `U+200B`-only `text` values as blank when falling back to `content_desc` in `lusor-format` ([lusor-ai/lusor#315](https://github.com/lusor-ai/lusor/pull/315) by [@omkarjainak](https://github.com/omkarjainak)).
+- **Faster Direct ADB RSA-2048 key generation.** Switched Direct ADB keypair generation to `aws-lc-rs`, eliminating slow pure-Rust keygen stalls.
+
 ## 0.7.9 (2027-01-01)
 
 ### Fixed
