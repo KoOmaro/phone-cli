@@ -30,14 +30,15 @@ use curve25519_dalek::scalar::Scalar;
 use lusor_drivers::adb::{
     android_media_session_dispatch_cmd, android_permission_prompt_type_error,
     classify_android_form_factor, clipboard_unsupported_reason, encode_adb_text_args,
-    is_android_permission_prompt, key_chord_rejected_message, key_chord_unsupported_message,
-    media_session_dispatch_failed, parse_current_display_size, parse_foreground_activity,
-    parse_foreground_package, parse_intent_handler, parse_pm_path_installed,
-    parse_pm_uninstall_succeeded, parse_screen_on, parse_soft_keyboard_frame,
-    parse_text_input_connected, validate_android_text, validate_open_url, validate_package_name,
-    AdbConnection, AdbDevice, AdbDeviceState, DeviceOs, FormFactor, ANDROID_DISPLAY_SIZE_COMMAND,
-    ANDROID_FOREGROUND_COMMAND, ANDROID_SCREEN_STATE_COMMAND, ANDROID_SOFT_KEYBOARD_COMMAND,
-    ANDROID_TEXT_INPUT_COMMAND, ASCII_CLIPBOARD_PASTE_MIN_CHARS,
+    focused_edit_text_len, is_android_permission_prompt, key_chord_rejected_message,
+    key_chord_unsupported_message, media_session_dispatch_failed, parse_current_display_size,
+    parse_foreground_activity, parse_foreground_package, parse_intent_handler,
+    parse_pm_path_installed, parse_pm_uninstall_succeeded, parse_screen_on,
+    parse_soft_keyboard_frame, parse_text_input_connected, validate_android_text,
+    validate_open_url, validate_package_name, AdbConnection, AdbDevice, AdbDeviceState, DeviceOs,
+    FormFactor, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
+    ANDROID_SCREEN_STATE_COMMAND, ANDROID_SOFT_KEYBOARD_COMMAND, ANDROID_TEXT_INPUT_COMMAND,
+    ASCII_CLIPBOARD_PASTE_MIN_CHARS, CLEAR_FALLBACK_DEL_COUNT,
 };
 use lusor_drivers::interact::{Frame, RawScreen};
 use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
@@ -164,9 +165,12 @@ const MAX_USB_SIGNATURE_ATTEMPTS: usize = 2;
 pub const USB_READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const FORM_FACTOR_PROBE_CMD: &str = r#"echo "ch=$(getprop ro.build.characteristics)"; echo "mf=$(getprop ro.product.manufacturer)"; echo "md=$(getprop ro.product.model)"; pm list features 2>/dev/null"#;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-const KEYCODE_ENTER: u32 = 66;
+const KEYCODE_A: u32 = 29;
 const KEYCODE_V: u32 = 50;
+const KEYCODE_ENTER: u32 = 66;
+const KEYCODE_DEL: u32 = 67;
 const KEYCODE_CTRL_LEFT: u32 = 113;
+const KEYCODE_MOVE_END: u32 = 123;
 const KEYCODE_PASTE: u32 = 279;
 const ANDROID_KEYCOMBINATION_MIN_SDK: u32 = 33;
 const INPUT_TEXT_CHUNK_PACING: Duration = Duration::from_millis(50);
@@ -3911,6 +3915,12 @@ fn parse_env_tls_pin(raw: Option<&std::ffi::OsStr>) -> Result<Option<[u8; 32]>, 
     parse_sha256_hex(env_pin).map(Some)
 }
 
+fn extract_ui_xml(raw: &str) -> Option<&str> {
+    raw.find("<?xml")
+        .or_else(|| raw.find("<hierarchy"))
+        .map(|start| &raw[start..])
+}
+
 impl DirectAdbSession {
     /// Connects to a USB-attached Android device via pure-Rust `nusb` bulk transfers and runs
     /// the ADB `CNXN`/`AUTH` handshake, performing one bounded retry on transient USB faults.
@@ -4684,8 +4694,8 @@ impl DirectAdbSession {
         for attempt in 0..=UI_DUMP_NULL_ROOT_RETRIES {
             // A failed dump can still exit 0, so remove the last file or `cat` would return an old screen.
             let xml = self.shell(UI_DUMP_COMMAND)?;
-            if let Some(xml_start) = xml.find("<?xml").or_else(|| xml.find("<hierarchy")) {
-                return Ok(parse_uiautomator_snapshot(&xml[xml_start..], Some(size)));
+            if let Some(hierarchy) = extract_ui_xml(&xml) {
+                return Ok(parse_uiautomator_snapshot(hierarchy, Some(size)));
             }
             let retry_null_root = xml.contains(UI_DUMP_NULL_ROOT_MESSAGE);
             last_output = xml;
@@ -4932,12 +4942,45 @@ impl DirectAdbSession {
 
     /// Clears the currently focused Android text input.
     ///
+    /// Uses `input keycombination 113 29` (Ctrl+A) plus `KEYCODE_DEL` on Android 13+
+    /// (API 33+) or when the SDK level is unavailable. On Android 12/12L (API 31-32)
+    /// and older, skips `keycombination` and falls back to `KEYCODE_MOVE_END` plus one
+    /// `KEYCODE_DEL` per character in the focused single-line `EditText` (or
+    /// `CLEAR_FALLBACK_DEL_COUNT` deletes when that length cannot be read).
+    ///
     /// # Errors
     ///
     /// Returns [`DirectAdbError`] on shell failure.
     pub fn clear_focused(&mut self) -> Result<(), DirectAdbError> {
-        let _ = self.shell("input keycombination 113 29 && input keyevent 67")?;
+        let skip_keycombination = self
+            .android_sdk_level()
+            .ok()
+            .flatten()
+            .is_some_and(|sdk| sdk < ANDROID_KEYCOMBINATION_MIN_SDK);
+        if !skip_keycombination && matches!(self.ctrl_combination(KEYCODE_A), Ok(true)) {
+            return self.keyevent(KEYCODE_DEL);
+        }
+        let del_count = self
+            .focused_text_len()
+            .unwrap_or(CLEAR_FALLBACK_DEL_COUNT)
+            .min(CLEAR_FALLBACK_DEL_COUNT);
+        if del_count == 0 {
+            return Ok(());
+        }
+        self.keyevent(KEYCODE_MOVE_END)?;
+        let mut cmd = String::with_capacity(14 + del_count * 3);
+        cmd.push_str("input keyevent");
+        for _ in 0..del_count {
+            cmd.push_str(" 67");
+        }
+        self.shell_checked(&cmd, "shell input keyevent")?;
         Ok(())
+    }
+
+    fn focused_text_len(&mut self) -> Option<usize> {
+        let raw = self.shell(UI_DUMP_COMMAND).ok()?;
+        let xml = extract_ui_xml(&raw)?;
+        focused_edit_text_len(xml)
     }
 
     /// Types text into the currently focused Android field.
@@ -8584,5 +8627,141 @@ mod tests {
         assert!(msg.contains("rejected `input keycombination`"), "{msg}");
         assert!(msg.contains("API 34"), "{msg}");
         assert!(!msg.contains("Android 13 (API 33) or newer"), "{msg}");
+    }
+
+    #[test]
+    fn direct_adb_clear_focused_uses_ctrl_a_and_del_on_android_13_plus() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"34\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        session.clear_focused().expect("clear focused on API 34");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let calls = calls.lock().expect("calls").clone();
+        assert_eq!(
+            calls,
+            vec![
+                "shell:getprop ro.build.version.sdk".to_string(),
+                "shell:input keycombination 113 29".to_string(),
+                "shell:input keyevent 67".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_adb_clear_focused_skips_keycombination_and_uses_exact_len_on_android_12_and_older() {
+        for sdk in ["26", "32"] {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let calls_c = Arc::clone(&calls);
+            let sdk_reply = format!("{sdk}\n").into_bytes();
+            let (mut session, server) = super::test_support::mock_shell_session(
+                "DIRECT",
+                move |dest| {
+                    calls_c.lock().expect("calls").push(dest.to_string());
+                    if dest == "shell:getprop ro.build.version.sdk" {
+                        Some(sdk_reply.clone())
+                    } else if dest.contains("uiautomator dump") {
+                        Some(
+                            br#"<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node class="android.widget.EditText" text="50" focused="true" bounds="[0,0][200,100]" /></hierarchy>"#
+                                .to_vec(),
+                        )
+                    } else {
+                        Some(Vec::new())
+                    }
+                },
+            );
+            session.clear_focused().expect("clear focused on older API");
+            drop(session);
+            server.join().expect("mock phone");
+
+            let calls = calls.lock().expect("calls").clone();
+            assert!(
+                !calls.iter().any(|c| c.contains("keycombination")),
+                "API {sdk} must skip keycombination: {calls:?}"
+            );
+            assert!(
+                calls.contains(&"shell:input keyevent 123".to_string()),
+                "API {sdk} must send MOVE_END: {calls:?}"
+            );
+            assert!(
+                calls.contains(&"shell:input keyevent 67 67".to_string()),
+                "API {sdk} must delete exact focused text length: {calls:?}"
+            );
+        }
+
+        // Empty focused EditText sends zero delete keyevents.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) = super::test_support::mock_shell_session(
+            "DIRECT",
+            move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"26\n".to_vec())
+                } else if dest.contains("uiautomator dump") {
+                    Some(
+                        br#"<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node class="android.widget.EditText" text="" focused="true" bounds="[0,0][200,100]" /></hierarchy>"#
+                            .to_vec(),
+                    )
+                } else {
+                    Some(Vec::new())
+                }
+            },
+        );
+        session.clear_focused().expect("empty field no-op clear");
+        drop(session);
+        server.join().expect("mock phone");
+        let calls = calls.lock().expect("calls").clone();
+        assert!(
+            !calls.iter().any(|c| c.contains("input keyevent")),
+            "empty field should not emit keyevents: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn direct_adb_clear_focused_falls_back_to_200_dels_when_keycombination_rejected_and_dump_unusable(
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"\n".to_vec())
+                } else if dest.starts_with("shell:input keycombination ") {
+                    Some(b"Error: Unknown command 'keycombination'\n".to_vec())
+                } else if dest.contains("uiautomator dump") {
+                    Some(b"ERROR: null root node\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        session
+            .clear_focused()
+            .expect("clear focused fallback when keycombination rejected");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let calls = calls.lock().expect("calls").clone();
+        assert!(calls.contains(&"shell:input keycombination 113 29".to_string()));
+        assert!(calls.contains(&"shell:input keyevent 123".to_string()));
+        let del_cmd = calls
+            .iter()
+            .find(|c| c.starts_with("shell:input keyevent 67"))
+            .expect("fallback DEL batch");
+        assert_eq!(
+            del_cmd.matches(" 67").count(),
+            CLEAR_FALLBACK_DEL_COUNT,
+            "{del_cmd}"
+        );
     }
 }
